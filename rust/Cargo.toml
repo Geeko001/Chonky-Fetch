@@ -1,0 +1,15 @@
+[package]
+name = "dm-engine"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "dm_engine"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

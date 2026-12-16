@@ -1,0 +1,22 @@
+# Local Android configuration and credentials
+local.properties
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+
+# Android Studio and Gradle
+.idea/
+*.iml
+.gradle/
+build/
+**/build/
+app/build/
+
+# Rust outputs
+rust/target/
+
+# Stitch exports and downloaded archives are design references, not app source
+stitch_*/
+*.zip
