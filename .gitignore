@@ -5,6 +5,10 @@ local.properties
 !.env.example
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+key.properties
 
 # Android Studio and Gradle
 .idea/
@@ -13,6 +17,8 @@ local.properties
 build/
 **/build/
 app/build/
+*.apk
+*.aab
 
 # Rust outputs
 rust/target/
