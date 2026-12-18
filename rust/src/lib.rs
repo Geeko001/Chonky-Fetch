@@ -145,10 +145,10 @@ fn probe(url: &str) -> Result<(u64, bool), String> {
     Ok((len, ranges))
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_init(
-    mut e: JNIEnv,
-    _: JClass,
-    path: JString,
+pub extern "system" fn Java_com_dm_app_NativeEngine_init<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
+    path: JString<'a>,
 ) -> jni::sys::jstring {
     if ROOT.get().is_some() {
         return out(&mut e, "ok".into());
@@ -181,10 +181,10 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_init(
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_probe(
-    mut e: JNIEnv,
-    _: JClass,
-    url: JString,
+pub extern "system" fn Java_com_dm_app_NativeEngine_probe<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
+    url: JString<'a>,
 ) -> jni::sys::jstring {
     let u = jstr(&mut e, url);
     out(
@@ -196,11 +196,11 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_probe(
     )
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_create(
-    mut e: JNIEnv,
-    _: JClass,
-    url: JString,
-    name: JString,
+pub extern "system" fn Java_com_dm_app_NativeEngine_create<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
+    url: JString<'a>,
+    name: JString<'a>,
     workers: jni::sys::jint,
     resumable: jni::sys::jboolean,
 ) -> jni::sys::jstring {
@@ -619,10 +619,10 @@ fn download_chunk(
     Ok(())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_start(
-    mut e: JNIEnv,
-    _: JClass,
-    id: JString,
+pub extern "system" fn Java_com_dm_app_NativeEngine_start<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
@@ -634,10 +634,10 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_start(
     }
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_pause(
-    mut e: JNIEnv,
-    _: JClass,
-    id: JString,
+pub extern "system" fn Java_com_dm_app_NativeEngine_pause<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
@@ -650,10 +650,10 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_pause(
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_resume(
-    mut e: JNIEnv,
-    _: JClass,
-    id: JString,
+pub extern "system" fn Java_com_dm_app_NativeEngine_resume<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
@@ -665,10 +665,10 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_resume(
     }
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_cancel(
-    mut e: JNIEnv,
-    _: JClass,
-    id: JString,
+pub extern "system" fn Java_com_dm_app_NativeEngine_cancel<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
@@ -681,9 +681,9 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_cancel(
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_list(
-    mut e: JNIEnv,
-    _: JClass,
+pub extern "system" fn Java_com_dm_app_NativeEngine_list<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
 ) -> jni::sys::jstring {
     let a = jobs()
         .lock()
@@ -696,9 +696,9 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_list(
     out(&mut e, json(a))
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_shutdown(
-    mut e: JNIEnv,
-    _: JClass,
+pub extern "system" fn Java_com_dm_app_NativeEngine_shutdown<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
 ) -> jni::sys::jstring {
     if let Ok(m) = jobs().lock() {
         for j in m.values() {
@@ -714,9 +714,9 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_shutdown(
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_clearFinished(
-    mut e: JNIEnv,
-    _: JClass,
+pub extern "system" fn Java_com_dm_app_NativeEngine_clearFinished<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
 ) -> jni::sys::jstring {
     if let Ok(mut m) = jobs().lock() {
         let ids = m
