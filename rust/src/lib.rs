@@ -3,18 +3,21 @@ use jni::{
     JNIEnv,
 };
 use reqwest::{
-    blocking::Client,
-    header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE},
+    header::{
+        ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH, IF_UNMODIFIED_SINCE,
+        LAST_MODIFIED, RANGE,
+    },
+    Client,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        atomic::{AtomicU8, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -41,18 +44,49 @@ struct Transfer {
     chunks: Vec<Chunk>,
     resumable: bool,
     workers: usize,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+    #[serde(default)]
+    stream_eof: bool,
+}
+#[derive(Default)]
+struct RunControl {
+    running: bool,
 }
 struct Live {
     data: Mutex<Transfer>,
-    stopped: AtomicBool,
-    running: AtomicBool,
+    directory: PathBuf,
+    stop_reason: AtomicU8,
+    control: Mutex<RunControl>,
+    run_done: Condvar,
+    cancellation: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    file_lock: Mutex<()>,
     active: Mutex<Vec<bool>>,
     can_split: Mutex<Vec<bool>>,
 }
+const STOP_NONE: u8 = 0;
+const STOP_PAUSE: u8 = 1;
+const STOP_CANCEL: u8 = 2;
+const STOP_SHUTDOWN: u8 = 3;
+const STOP_FAILURE: u8 = 4;
+const STOP_RANGE_REJECTED: u8 = 5;
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static JOBS: OnceLock<Mutex<HashMap<String, Arc<Live>>>> = OnceLock::new();
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 fn jobs() -> &'static Mutex<HashMap<String, Arc<Live>>> {
     JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("xdm-net")
+            .enable_all()
+            .build()
+            .expect("create xDM async runtime")
+    })
 }
 fn root() -> PathBuf {
     ROOT.get()
@@ -62,16 +96,29 @@ fn root() -> PathBuf {
 fn dir(id: &str) -> PathBuf {
     root().join(id)
 }
-fn save(job: &Live) {
+fn save(job: &Live) -> Result<(), String> {
     if let Ok(d) = job.data.lock() {
-        let p = dir(&d.id);
-        let _ = fs::create_dir_all(&p);
-        if let Ok(b) = serde_json::to_vec(&*d) {
-            let tmp = p.join("state.tmp");
-            if fs::write(&tmp, b).is_ok() {
-                let _ = fs::rename(tmp, p.join("state.json"));
+        fs::create_dir_all(&job.directory).map_err(|e| format!("state directory: {e}"))?;
+        let bytes = serde_json::to_vec(&*d).map_err(|e| format!("serialize state: {e}"))?;
+        let tmp = job.directory.join("state.tmp");
+        let state = job.directory.join("state.json");
+        let mut file = File::create(&tmp).map_err(|e| format!("create state: {e}"))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("write state: {e}"))?;
+        file.sync_all().map_err(|e| format!("sync state: {e}"))?;
+        if let Err(error) = fs::rename(&tmp, &state) {
+            // Android/Linux rename replaces atomically. Windows test hosts do
+            // not replace an existing destination with std::fs::rename.
+            if state.exists() {
+                fs::remove_file(&state).map_err(|_| format!("replace state: {error}"))?;
+                fs::rename(tmp, state).map_err(|e| format!("replace state: {e}"))?;
+            } else {
+                return Err(format!("replace state: {error}"));
             }
         }
+        Ok(())
+    } else {
+        Err("transfer state lock poisoned".into())
     }
 }
 fn json<T: Serialize>(v: T) -> String {
@@ -85,70 +132,296 @@ fn out<'a>(env: &mut JNIEnv<'a>, s: String) -> jni::sys::jstring {
         .map(|x| x.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
-fn probe(url: &str) -> Result<(u64, bool), String> {
-    let c = Client::builder()
-        .timeout(Duration::from_secs(30))
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Validators {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+impl Validators {
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        Self {
+            etag: headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            last_modified: headers
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+        }
+    }
+    fn can_pin(&self) -> bool {
+        self.etag
+            .as_deref()
+            .is_some_and(|value| !value.trim_start().starts_with("W/"))
+            || self.last_modified.is_some()
+    }
+    fn matches(&self, other: &Self) -> bool {
+        if self.etag.is_none() && self.last_modified.is_none() {
+            return false;
+        }
+        self.etag == other.etag && self.last_modified == other.last_modified
+    }
+}
+#[derive(Clone, Debug)]
+struct ProbeInfo {
+    total: u64,
+    accepts_ranges: bool,
+    validators: Validators,
+}
+fn header_len(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let value = value.trim();
+    let (unit, range) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (interval, total) = range.split_once('/')?;
+    if total == "*" {
+        return None;
+    }
+    let (start, end) = interval.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+fn error_for_status(status: reqwest::StatusCode) -> String {
+    if status.as_u16() == 412 {
+        "__resource_changed__".into()
+    } else {
+        format!("HTTP {} / endpoint refused or expired", status.as_u16())
+    }
+}
+fn build_client(timeout: Duration) -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(timeout)
         .user_agent("XpressDownloadManager/0.1")
         .build()
+        .map_err(|e| e.to_string())
+}
+async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
+    let head = client.head(url).send().await;
+    let (head_total, mut validators, _head_ranges) = match head {
+        Ok(response) if response.status().is_success() => (
+            header_len(response.headers()).unwrap_or(0),
+            Validators::from_headers(response.headers()),
+            response
+                .headers()
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(',').any(|x| x.trim().eq_ignore_ascii_case("bytes"))),
+        ),
+        _ => (0, Validators::default(), false),
+    };
+
+    // A HEAD response or Accept-Ranges header is only a hint. Verify an actual
+    // one-byte request before creating ranged chunks.
+    let response = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
         .map_err(|e| e.to_string())?;
-    let mut r = c.head(url).send().map_err(|e| e.to_string())?;
-    if r.status().as_u16() == 405 || r.status().as_u16() == 501 {
-        r = c
-            .get(url)
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .map_err(|e| e.to_string())?;
-        if !r.status().is_success() {
-            return Err(format!(
-                "HTTP {} / endpoint refused or expired",
-                r.status().as_u16()
-            ));
-        }
-        let is_range = r.status().as_u16() == 206;
-        let total = r
+    if response.status().as_u16() == 416 && head_total == 0 {
+        return Ok(ProbeInfo {
+            total: 0,
+            accepts_ranges: false,
+            validators,
+        });
+    }
+    if !response.status().is_success() {
+        return Err(error_for_status(response.status()));
+    }
+    let response_validators = Validators::from_headers(response.headers());
+    if response_validators.etag.is_some() || response_validators.last_modified.is_some() {
+        validators = response_validators.clone();
+    }
+    if response.status().as_u16() == 206 {
+        let range = response
             .headers()
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit_once('/'))
-            .and_then(|(_, n)| n.parse::<u64>().ok())
-            .or_else(|| {
-                if is_range {
-                    None
-                } else {
-                    r.headers()
-                        .get(CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok())
-                }
-            })
-            .unwrap_or(0);
-        return Ok((total, is_range));
+            .and_then(parse_content_range);
+        if let Some((0, 0, total)) = range {
+            return Ok(ProbeInfo {
+                total,
+                accepts_ranges: true,
+                validators,
+            });
+        }
+        // A malformed partial response is not safe to use for chunking. If
+        // HEAD had a length, retain it and use a sequential request instead.
+        return Ok(ProbeInfo {
+            total: head_total,
+            accepts_ranges: false,
+            validators,
+        });
     }
-    if !r.status().is_success() {
+    if response.status().as_u16() != 200 {
         return Err(format!(
             "HTTP {} / endpoint refused or expired",
-            r.status().as_u16()
+            response.status().as_u16()
         ));
     }
-    let len = r
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let ranges = r
-        .headers()
-        .get(ACCEPT_RANGES)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("bytes"))
-        .unwrap_or(false);
-    Ok((len, ranges))
+    let total = header_len(response.headers()).unwrap_or(head_total);
+    Ok(ProbeInfo {
+        total,
+        accepts_ranges: false,
+        validators,
+    })
+}
+async fn probe(url: &str) -> Result<ProbeInfo, String> {
+    probe_with(&build_client(Duration::from_secs(30))?, url).await
+}
+fn validators_for(t: &Transfer) -> Validators {
+    Validators {
+        etag: t.etag.clone(),
+        last_modified: t.last_modified.clone(),
+    }
+}
+fn write_validators(t: &mut Transfer, validators: &Validators) {
+    t.etag = validators.etag.clone();
+    t.last_modified = validators.last_modified.clone();
+}
+fn make_chunks(total: u64, count: usize) -> Vec<Chunk> {
+    if total == 0 {
+        return vec![Chunk {
+            start: 0,
+            end: 0,
+            current: 0,
+            checkpoints: [false; 4],
+        }];
+    }
+    let count = count.max(1).min(total.min(8) as usize);
+    (0..count)
+        .map(|i| {
+            let start = (total as u128 * i as u128 / count as u128) as u64;
+            let next = (total as u128 * (i + 1) as u128 / count as u128) as u64;
+            Chunk {
+                start,
+                end: next - 1,
+                current: start,
+                checkpoints: [false; 4],
+            }
+        })
+        .collect()
+}
+fn validate_saved_transfer(data: &mut Transfer, directory: &PathBuf) -> Result<(), String> {
+    if data.id.is_empty() || data.chunks.is_empty() {
+        return Err("saved transfer has no id or chunks".into());
+    }
+    data.workers = data.workers.clamp(1, 8);
+    if data.total > 0 {
+        let mut ordered = data.chunks.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|chunk| chunk.start);
+        let mut next = 0u64;
+        for chunk in &ordered {
+            if chunk.start != next
+                || chunk.start > chunk.end
+                || chunk.end >= data.total
+                || chunk.current < chunk.start
+                || chunk.current > chunk.end + 1
+            {
+                return Err("saved chunk boundaries or offsets are invalid".into());
+            }
+            next = chunk.end + 1;
+        }
+        if next != data.total {
+            return Err("saved chunks do not cover the complete resource".into());
+        }
+    } else if data.chunks.len() != 1 || data.chunks[0].start != 0 {
+        return Err("saved unknown-size transfer has invalid chunks".into());
+    }
+    let payload = directory.join("payload.part");
+    let file_len = fs::metadata(&payload).map(|m| m.len()).unwrap_or(0);
+    if data
+        .chunks
+        .iter()
+        .any(|chunk| chunk.current > chunk.start && chunk.current > file_len)
+    {
+        reset_saved_progress(
+            data,
+            directory,
+            "Saved progress exceeded the partial file; transfer will restart",
+        );
+    }
+    data.downloaded = data
+        .chunks
+        .iter()
+        .map(|chunk| chunk.current.saturating_sub(chunk.start))
+        .sum();
+    if data.total > 0 && data.downloaded > data.total {
+        return Err("saved byte count exceeds the expected file size".into());
+    }
+    for chunk in &mut data.chunks {
+        let span = chunk.end.saturating_sub(chunk.start).saturating_add(1);
+        let done = chunk.current.saturating_sub(chunk.start);
+        for q in 1..=4 {
+            chunk.checkpoints[q - 1] = (done as u128) * 4 >= (span as u128) * q as u128;
+        }
+    }
+    if data.status == "downloading" {
+        data.status = "interrupted".into();
+    }
+    if data.status == "completed" {
+        let expected_file_len = data.total;
+        if file_len != expected_file_len || (data.total == 0 && !data.stream_eof) {
+            reset_saved_progress(
+                data,
+                directory,
+                "Completed state did not match the saved file; transfer will restart",
+            );
+        }
+    }
+    if !matches!(
+        data.status.as_str(),
+        "queued" | "interrupted" | "paused" | "completed" | "failed" | "cancelled"
+    ) {
+        return Err("saved transfer has an unknown state".into());
+    }
+    Ok(())
+}
+fn reset_saved_progress(data: &mut Transfer, directory: &PathBuf, message: &str) {
+    let _ = File::create(directory.join("payload.part"));
+    data.chunks = make_chunks(data.total, 1);
+    data.downloaded = 0;
+    data.speed = 0.0;
+    data.stream_eof = false;
+    data.status = "interrupted".into();
+    data.error = message.into();
+}
+fn corrupt_state_placeholder(id: String, directory: &PathBuf) -> Transfer {
+    let _ = File::create(directory.join("payload.part"));
+    Transfer {
+        id,
+        url: String::new(),
+        name: "Recovered transfer (saved state is damaged)".into(),
+        total: 0,
+        accepts_ranges: false,
+        downloaded: 0,
+        speed: 0.0,
+        status: "failed".into(),
+        error: "Saved transfer state was unreadable; clear it and add the URL again".into(),
+        chunks: make_chunks(0, 1),
+        resumable: false,
+        workers: 1,
+        etag: None,
+        last_modified: None,
+        stream_eof: false,
+    }
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_init(
-    mut e: JNIEnv,
+pub extern "system" fn Java_com_dm_app_NativeEngine_init<'a>(
+    mut e: JNIEnv<'a>,
     _: JClass,
-    path: JString,
+    path: JString<'a>,
 ) -> jni::sys::jstring {
     if ROOT.get().is_some() {
         return out(&mut e, "ok".into());
@@ -158,83 +431,95 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_init(
     let _ = fs::create_dir_all(root());
     if let Ok(entries) = fs::read_dir(root()) {
         for x in entries.flatten() {
-            if let Ok(b) = fs::read(x.path().join("state.json")) {
-                if let Ok(mut t) = serde_json::from_slice::<Transfer>(&b) {
-                    if t.status == "downloading" {
-                        t.status = "interrupted".into();
-                    }
-                    let live = Arc::new(Live {
-                        data: Mutex::new(t.clone()),
-                        stopped: AtomicBool::new(true),
-                        running: AtomicBool::new(false),
-                        active: Mutex::new(Vec::new()),
-                        can_split: Mutex::new(Vec::new()),
-                    });
-                    if let Ok(mut m) = jobs().lock() {
-                        m.insert(t.id, live.clone());
-                    }
-                    save(&live);
-                }
+            let directory = x.path();
+            if !directory.is_dir() {
+                continue;
             }
+            let entry_id = x.file_name().to_string_lossy().into_owned();
+            let has_state =
+                directory.join("state.json").exists() || directory.join("state.tmp").exists();
+            if !has_state {
+                continue;
+            }
+            let state = fs::read(directory.join("state.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Transfer>(&bytes).ok())
+                .or_else(|| {
+                    fs::read(directory.join("state.tmp"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Transfer>(&bytes).ok())
+                });
+            let mut transfer = match state {
+                Some(mut state) => {
+                    if state.id == entry_id
+                        && validate_saved_transfer(&mut state, &directory).is_ok()
+                    {
+                        state
+                    } else {
+                        corrupt_state_placeholder(entry_id, &directory)
+                    }
+                }
+                None => corrupt_state_placeholder(entry_id, &directory),
+            };
+            if transfer.status == "downloading" {
+                transfer.status = "interrupted".into();
+            }
+            let live = Arc::new(Live {
+                data: Mutex::new(transfer.clone()),
+                directory,
+                stop_reason: AtomicU8::new(STOP_NONE),
+                control: Mutex::new(RunControl::default()),
+                run_done: Condvar::new(),
+                cancellation: Mutex::new(None),
+                file_lock: Mutex::new(()),
+                active: Mutex::new(Vec::new()),
+                can_split: Mutex::new(Vec::new()),
+            });
+            if let Ok(mut m) = jobs().lock() {
+                m.insert(transfer.id, live.clone());
+            }
+            let _ = save(&live);
         }
     }
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_probe(
-    mut e: JNIEnv,
+pub extern "system" fn Java_com_dm_app_NativeEngine_probe<'a>(
+    mut e: JNIEnv<'a>,
     _: JClass,
-    url: JString,
+    url: JString<'a>,
 ) -> jni::sys::jstring {
     let u = jstr(&mut e, url);
     out(
         &mut e,
-        match probe(&u) {
-            Ok((size, ranges)) => json(serde_json::json!({"ok":true,"size":size,"ranges":ranges})),
+        match runtime().block_on(probe(&u)) {
+            Ok(info) => {
+                json(serde_json::json!({"ok":true,"size":info.total,"ranges":info.accepts_ranges}))
+            }
             Err(x) => json(serde_json::json!({"ok":false,"error":x})),
         },
     )
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_create(
-    mut e: JNIEnv,
+pub extern "system" fn Java_com_dm_app_NativeEngine_create<'a>(
+    mut e: JNIEnv<'a>,
     _: JClass,
-    url: JString,
-    name: JString,
+    url: JString<'a>,
+    name: JString<'a>,
     workers: jni::sys::jint,
     resumable: jni::sys::jboolean,
 ) -> jni::sys::jstring {
     let u = jstr(&mut e, url);
     let n = jstr(&mut e, name);
-    let result = probe(&u).map(|(size, ranges)| {
+    let result = runtime().block_on(probe(&u)).and_then(|info| {
         let id = uuid::Uuid::new_v4().to_string();
-        let total = size;
-        let count = if size == 0 || !ranges {
+        let total = info.total;
+        let count = if total == 0 || !info.accepts_ranges || !info.validators.can_pin() {
             1
         } else {
-            ((size / 8_388_608).max(1).min(8) as usize).min((workers.max(1) as usize) * 2)
+            ((total / 8_388_608).max(1).min(8) as usize).min((workers.max(1) as usize) * 2)
         };
-        let mut chunks = Vec::new();
-        if total > 0 && ranges {
-            for i in 0..count {
-                let a = (total as u128 * i as u128 / count as u128) as u64;
-                let b =
-                    ((total as u128 * (i + 1) as u128 / count as u128) as u64).saturating_sub(1);
-                chunks.push(Chunk {
-                    start: a,
-                    end: b,
-                    current: a,
-                    checkpoints: [false; 4],
-                });
-            }
-        } else {
-            chunks.push(Chunk {
-                start: 0,
-                end: total.saturating_sub(1),
-                current: 0,
-                checkpoints: [false; 4],
-            });
-        }
+        let chunks = make_chunks(total, if info.accepts_ranges { count } else { 1 });
         let t = Transfer {
             id: id.clone(),
             url: u.clone(),
@@ -244,7 +529,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_create(
                 n.clone()
             },
             total,
-            accepts_ranges: ranges,
+            accepts_ranges: info.accepts_ranges,
             downloaded: 0,
             speed: 0.0,
             status: "queued".into(),
@@ -252,20 +537,28 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_create(
             chunks,
             resumable: resumable != 0,
             workers: workers.clamp(1, 8) as usize,
+            etag: info.validators.etag,
+            last_modified: info.validators.last_modified,
+            stream_eof: false,
         };
+        let directory = dir(&id);
         let live = Arc::new(Live {
             data: Mutex::new(t),
-            stopped: AtomicBool::new(true),
-            running: AtomicBool::new(false),
+            directory: directory.clone(),
+            stop_reason: AtomicU8::new(STOP_NONE),
+            control: Mutex::new(RunControl::default()),
+            run_done: Condvar::new(),
+            cancellation: Mutex::new(None),
+            file_lock: Mutex::new(()),
             active: Mutex::new(Vec::new()),
             can_split: Mutex::new(Vec::new()),
         });
+        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        save(&live)?;
         if let Ok(mut m) = jobs().lock() {
             m.insert(id.clone(), live.clone());
         }
-        let _ = fs::create_dir_all(dir(&id));
-        save(&live);
-        id
+        Ok(id)
     });
     out(
         &mut e,
@@ -296,6 +589,10 @@ fn take_work(job: &Live, queue: &Mutex<VecDeque<usize>>) -> Option<usize> {
     if !d.accepts_ranges || d.total == 0 {
         return None;
     }
+    let max_chunks = d.workers.saturating_mul(4).clamp(1, 32);
+    if d.chunks.len() >= max_chunks {
+        return None;
+    }
     let mut active = job.active.lock().ok()?;
     let mut can_split = job.can_split.lock().ok()?;
     let candidate = active
@@ -310,7 +607,7 @@ fn take_work(job: &Live, queue: &Mutex<VecDeque<usize>>) -> Option<usize> {
         .max_by_key(|(_, remaining)| *remaining)?;
     let (ix, remaining) = candidate;
     let old_end = d.chunks[ix].end;
-    let midpoint = d.chunks[ix].current + remaining / 2 - 1;
+    let midpoint = d.chunks[ix].current + (remaining / 2).saturating_sub(1);
     d.chunks[ix].end = midpoint;
     d.chunks[ix].checkpoints = [false; 4];
     let new_ix = d.chunks.len();
@@ -325,217 +622,648 @@ fn take_work(job: &Live, queue: &Mutex<VecDeque<usize>>) -> Option<usize> {
     Some(new_ix)
 }
 
-fn run(job: Arc<Live>) {
-    if job
-        .running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+fn schedule_run(job: Arc<Live>, resume: bool) {
+    let mut retry_after_stop = false;
+    let cancellation = {
+        let Ok(mut control) = job.control.lock() else {
+            return;
+        };
+        if control.running {
+            if !resume || job.stop_reason.load(Ordering::SeqCst) == STOP_NONE {
+                return;
+            }
+            while control.running {
+                match job.run_done.wait(control) {
+                    Ok(next) => control = next,
+                    Err(_) => return,
+                }
+            }
+            retry_after_stop = true;
+            None
+        } else {
+            if resume
+                && !job
+                    .data
+                    .lock()
+                    .map(|data| {
+                        matches!(
+                            data.status.as_str(),
+                            "queued" | "paused" | "interrupted" | "failed"
+                        )
+                    })
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            control.running = true;
+            job.stop_reason.store(STOP_NONE, Ordering::SeqCst);
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            if let Ok(mut active_sender) = job.cancellation.lock() {
+                *active_sender = Some(sender);
+            }
+            Some(receiver)
+        }
+    };
+    if retry_after_stop {
+        schedule_run(job, true);
         return;
     }
-    if let Ok(mut d) = job.data.lock() {
-        d.status = "downloading".into();
-        d.error.clear();
-        if !d.resumable || !d.accepts_ranges || d.total == 0 {
-            for c in &mut d.chunks {
-                c.current = c.start;
-                c.checkpoints = [false; 4];
+    let Some(cancellation) = cancellation else {
+        return;
+    };
+    let worker_job = job.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("xdm-transfer".into())
+        .spawn(move || run(worker_job, cancellation))
+    {
+        if let Ok(mut data) = job.data.lock() {
+            data.status = "failed".into();
+            data.error = format!("Could not start transfer worker: {error}");
+        }
+        if let Ok(mut control) = job.control.lock() {
+            control.running = false;
+        }
+        job.run_done.notify_all();
+        let _ = save(&job);
+    }
+}
+
+fn reset_payload(job: &Live) -> Result<(), String> {
+    File::create(job.directory.join("payload.part"))
+        .and_then(|file| file.sync_all())
+        .map_err(|e| format!("reset partial file: {e}"))
+}
+
+async fn reconcile_remote(
+    job: &Live,
+    mut cancellation: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let (url, old_total, old_validators, has_progress, resumable, workers) = {
+        let data = job.data.lock().map_err(|e| e.to_string())?;
+        (
+            data.url.clone(),
+            data.total,
+            validators_for(&data),
+            data.downloaded > 0 || data.chunks.iter().any(|c| c.current > c.start),
+            data.resumable,
+            data.workers,
+        )
+    };
+    let info = tokio::select! {
+        biased;
+        _ = cancellation.changed() => return Err("__stopped__".into()),
+        result = probe(&url) => result?,
+    };
+    let same_resource = old_total == info.total && old_validators.matches(&info.validators);
+    let preserve = resumable && has_progress && same_resource && info.accepts_ranges;
+    let reset = has_progress && !preserve;
+    if reset {
+        reset_payload(job)?;
+    }
+    let mut data = job.data.lock().map_err(|e| e.to_string())?;
+    data.stream_eof = false;
+    if reset || !has_progress {
+        data.total = info.total;
+        data.accepts_ranges = info.accepts_ranges;
+        write_validators(&mut data, &info.validators);
+        let count = if info.accepts_ranges && info.total > 0 && info.validators.can_pin() {
+            ((info.total / 8_388_608).max(1).min(8) as usize).min(workers * 2)
+        } else {
+            1
+        };
+        data.chunks = make_chunks(info.total, count);
+        data.downloaded = 0;
+        data.speed = 0.0;
+        data.stream_eof = false;
+    }
+    if reset {
+        data.error =
+            "Remote resource changed or could not be validated; restarted from the beginning"
+                .into();
+    }
+    Ok(())
+}
+
+fn run(job: Arc<Live>, mut cancellation: tokio::sync::watch::Receiver<bool>) {
+    let client = match build_client(Duration::from_secs(60 * 60 * 24)) {
+        Ok(client) => Arc::new(client),
+        Err(error) => {
+            fail_job(&job, error);
+            finish_run(&job);
+            return;
+        }
+    };
+    let needs_revalidation = job
+        .data
+        .lock()
+        .map(|d| d.status != "queued")
+        .unwrap_or(true);
+    if needs_revalidation {
+        if let Err(error) = runtime().block_on(reconcile_remote(&job, cancellation.clone())) {
+            if error != "__stopped__" {
+                fail_job(&job, error);
+                let _ = save(&job);
             }
-            d.downloaded = 0;
-            let _ = File::create(dir(&d.id).join("payload.part"));
+            finish_run(&job);
+            return;
         }
     }
-    job.stopped.store(false, Ordering::SeqCst);
-    save(&job);
+
+    loop {
+        if let Ok(mut data) = job.data.lock() {
+            data.status = "downloading".into();
+            data.error.clear();
+        }
+        if let Err(error) = save(&job) {
+            fail_job(&job, error);
+            break;
+        }
+        let range_rejected = match run_pass(&job, client.clone(), cancellation.clone()) {
+            Ok(value) => value,
+            Err(error) => {
+                if job.stop_reason.load(Ordering::SeqCst) == STOP_NONE {
+                    fail_job(&job, error);
+                }
+                false
+            }
+        };
+        if range_rejected {
+            if let Err(error) = fallback_to_stream(&job) {
+                fail_job(&job, error);
+                break;
+            }
+            job.stop_reason.store(STOP_NONE, Ordering::SeqCst);
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            if let Ok(mut current) = job.cancellation.lock() {
+                *current = Some(sender);
+            }
+            cancellation = receiver;
+            continue;
+        }
+        finish_transfer(&job);
+        let _ = save(&job);
+        break;
+    }
+    finish_run(&job);
+}
+
+fn fail_job(job: &Live, error: String) {
+    if let Ok(mut data) = job.data.lock() {
+        data.status = "failed".into();
+        data.error = error;
+    }
+    job.stop_reason.store(STOP_FAILURE, Ordering::SeqCst);
+    if let Ok(sender) = job.cancellation.lock() {
+        if let Some(sender) = sender.as_ref() {
+            let _ = sender.send(true);
+        }
+    }
+}
+
+fn fallback_to_stream(job: &Live) -> Result<(), String> {
+    let mut data = job.data.lock().map_err(|e| e.to_string())?;
+    data.accepts_ranges = false;
+    data.chunks = make_chunks(data.total, 1);
+    data.downloaded = 0;
+    data.speed = 0.0;
+    data.stream_eof = false;
+    data.error.clear();
+    drop(data);
+    reset_payload(job)?;
+    save(job)
+}
+
+fn finish_transfer(job: &Live) {
+    if let Ok(mut data) = job.data.lock() {
+        if data.status == "downloading" {
+            let complete = if data.total == 0 {
+                data.stream_eof
+            } else {
+                data.chunks.iter().all(|c| c.current > c.end) && data.downloaded == data.total
+            };
+            if complete {
+                data.status = "completed".into();
+            } else if job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
+                data.status = match job.stop_reason.load(Ordering::SeqCst) {
+                    STOP_PAUSE => "paused",
+                    STOP_CANCEL => "cancelled",
+                    STOP_SHUTDOWN => "interrupted",
+                    _ => "failed",
+                }
+                .into();
+                if matches!(
+                    job.stop_reason.load(Ordering::SeqCst),
+                    STOP_PAUSE | STOP_CANCEL | STOP_SHUTDOWN
+                ) {
+                    data.error.clear();
+                }
+            } else {
+                data.status = "failed".into();
+                data.error = "Transfer ended before all expected bytes were received".into();
+            }
+        }
+    }
+}
+
+fn finish_run(job: &Arc<Live>) {
+    let reason = job.stop_reason.load(Ordering::SeqCst);
+    if let Ok(_file_guard) = job.file_lock.lock() {
+        let payload = job.directory.join("payload.part");
+        if reason == STOP_CANCEL {
+            let _ = fs::remove_file(&payload);
+            if let Ok(mut data) = job.data.lock() {
+                data.chunks = make_chunks(data.total, 1);
+                data.downloaded = 0;
+                data.stream_eof = false;
+                data.speed = 0.0;
+                data.status = "cancelled".into();
+                data.error.clear();
+            }
+        } else if payload.exists() {
+            let _ = File::open(&payload).and_then(|file| file.sync_data());
+        }
+        if let Ok(mut data) = job.data.lock() {
+            if data.status == "downloading" {
+                data.status = match reason {
+                    STOP_PAUSE => "paused",
+                    STOP_CANCEL => "cancelled",
+                    STOP_SHUTDOWN => "interrupted",
+                    STOP_FAILURE => "failed",
+                    _ => "failed",
+                }
+                .into();
+                if reason == STOP_NONE {
+                    data.error = "Transfer stopped unexpectedly".into();
+                }
+            }
+        }
+        let _ = save(job);
+    }
+    if let Ok(mut sender) = job.cancellation.lock() {
+        *sender = None;
+    }
+    if let Ok(mut control) = job.control.lock() {
+        control.running = false;
+        job.run_done.notify_all();
+    }
+}
+
+fn request_stop(job: &Arc<Live>, reason: u8) {
+    {
+        let Ok(mut control) = job.control.lock() else {
+            return;
+        };
+        if control.running {
+            let current = job.stop_reason.load(Ordering::SeqCst);
+            if current != STOP_CANCEL
+                && (current == STOP_NONE
+                    || reason == STOP_CANCEL
+                    || (current == STOP_RANGE_REJECTED
+                        && matches!(reason, STOP_PAUSE | STOP_SHUTDOWN)))
+            {
+                job.stop_reason.store(reason, Ordering::SeqCst);
+            }
+            if let Ok(sender) = job.cancellation.lock() {
+                if let Some(sender) = sender.as_ref() {
+                    let _ = sender.send(true);
+                }
+            }
+            while control.running {
+                match job.run_done.wait(control) {
+                    Ok(next) => control = next,
+                    Err(_) => return,
+                }
+            }
+            return;
+        }
+    }
+
+    job.stop_reason.store(reason, Ordering::SeqCst);
+    if let Ok(_file_guard) = job.file_lock.lock() {
+        if reason == STOP_CANCEL {
+            let _ = fs::remove_file(job.directory.join("payload.part"));
+        } else {
+            let payload = job.directory.join("payload.part");
+            if payload.exists() {
+                let _ = File::open(payload).and_then(|file| file.sync_data());
+            }
+        }
+        if let Ok(mut data) = job.data.lock() {
+            match reason {
+                STOP_PAUSE if matches!(data.status.as_str(), "queued" | "downloading") => {
+                    data.status = "paused".into();
+                }
+                STOP_CANCEL => {
+                    data.status = "cancelled".into();
+                    data.error.clear();
+                    data.chunks = make_chunks(data.total, 1);
+                    data.downloaded = 0;
+                    data.speed = 0.0;
+                    data.stream_eof = false;
+                }
+                STOP_SHUTDOWN if data.status == "downloading" => {
+                    data.status = "interrupted".into();
+                }
+                _ => {}
+            }
+        }
+        let _ = save(job);
+    }
+}
+
+fn run_pass(
+    job: &Arc<Live>,
+    client: Arc<Client>,
+    cancellation: tokio::sync::watch::Receiver<bool>,
+) -> Result<bool, String> {
     let (workers, count) = job
         .data
         .lock()
         .map(|d| {
-            (
-                if d.accepts_ranges && d.total > 0 {
-                    d.workers
-                } else {
-                    1
-                },
-                d.chunks.len(),
-            )
+            let parallel = d.accepts_ranges && d.total > 0 && validators_for(&d).can_pin();
+            (if parallel { d.workers } else { 1 }, d.chunks.len())
         })
-        .unwrap_or((1, 1));
-    let _ = job.active.lock().map(|mut x| *x = vec![false; count]);
-    let _ = job.can_split.lock().map(|mut x| *x = vec![false; count]);
+        .map_err(|e| e.to_string())?;
+    *job.active.lock().map_err(|e| e.to_string())? = vec![false; count];
+    *job.can_split.lock().map_err(|e| e.to_string())? = vec![false; count];
     let queue = Arc::new(Mutex::new((0..count).collect::<VecDeque<_>>()));
     let start = Instant::now();
     let mut handles = Vec::new();
-    for _ in 0..workers.min(count).max(1) {
+    for _ in 0..workers.min(count).clamp(1, 8) {
         let j = job.clone();
         let q = queue.clone();
-        handles.push(thread::spawn(move || loop {
-            if j.stopped.load(Ordering::SeqCst) {
-                break;
-            }
-            let ix = loop {
-                if j.stopped.load(Ordering::SeqCst) {
-                    return;
-                }
-                if let Some(ix) = take_work(&j, &q) {
-                    break ix;
-                }
-                let queued = q.lock().map(|x| !x.is_empty()).unwrap_or(false);
-                let active = j
-                    .active
-                    .lock()
-                    .map(|x| x.iter().any(|v| *v))
-                    .unwrap_or(false);
-                if !queued && !active {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(40));
-            };
-            let (url, chunk, total, ranges) = match j.data.lock() {
-                Ok(d) => {
-                    if ix >= d.chunks.len() {
-                        break;
-                    }
-                    (
-                        d.url.clone(),
-                        d.chunks[ix].clone(),
-                        d.total,
-                        d.accepts_ranges,
-                    )
-                }
-                Err(_) => break,
-            };
-            if ranges && total > 0 && chunk.current > chunk.end {
-                if let Ok(mut a) = j.active.lock() {
-                    if ix < a.len() {
-                        a[ix] = false;
-                    }
-                }
-                continue;
-            }
-            let is_range = ranges && total > 0 && chunk.end >= chunk.start;
-            let result = download_chunk(&j, &url, ix, chunk, is_range, total > 0);
-            if let Ok(mut a) = j.active.lock() {
-                if ix < a.len() {
-                    a[ix] = false;
-                }
-            }
-            if let Err(err) = result {
-                if let Ok(mut d) = j.data.lock() {
-                    d.status = "failed".into();
-                    d.error = err;
-                }
-                j.stopped.store(true, Ordering::SeqCst);
-                save(&j);
-                break;
-            }
-        }));
+        let c = client.clone();
+        let cancel = cancellation.clone();
+        handles.push(thread::spawn(move || worker_loop(j, q, c, cancel)));
     }
-    for h in handles {
-        let _ = h.join();
+    for handle in handles {
+        if handle.join().is_err() {
+            fail_job(job, "Transfer worker terminated unexpectedly".into());
+        }
     }
-    let fallback_to_stream = job
+    if let Ok(mut data) = job.data.lock() {
+        if start.elapsed().as_secs_f64() > 0.0 && data.downloaded > 0 {
+            let average = data.downloaded as f64 / start.elapsed().as_secs_f64();
+            data.speed = if data.speed == 0.0 {
+                average
+            } else {
+                0.75 * data.speed + 0.25 * average
+            };
+        }
+    }
+    let range_rejected = job
         .data
         .lock()
         .map(|d| d.error == "__range_rejected__")
         .unwrap_or(false);
-    if fallback_to_stream {
-        if let Ok(mut d) = job.data.lock() {
-            let total = d.total;
-            d.accepts_ranges = false;
-            d.chunks = vec![Chunk {
-                start: 0,
-                end: total.saturating_sub(1),
-                current: 0,
-                checkpoints: [false; 4],
-            }];
-            d.downloaded = 0;
-            d.error.clear();
-            d.status = "queued".into();
-            let _ = File::create(dir(&d.id).join("payload.part"));
-        }
-        job.stopped.store(true, Ordering::SeqCst);
-        job.running.store(false, Ordering::SeqCst);
-        run(job);
-        return;
+    if range_rejected && job.stop_reason.load(Ordering::SeqCst) == STOP_RANGE_REJECTED {
+        return Ok(true);
     }
-    if let Ok(mut d) = job.data.lock() {
-        if d.status == "downloading" {
-            d.status = if d.total == 0 || d.downloaded >= d.total {
-                "completed"
-            } else {
-                "paused"
-            }
-            .into();
-        }
-        if start.elapsed().as_secs_f64() > 0.0 && d.downloaded > 0 {
-            d.speed = 0.75 * d.speed + 0.25 * (d.downloaded as f64 / start.elapsed().as_secs_f64());
-        }
+    let error = job
+        .data
+        .lock()
+        .map(|d| d.error.clone())
+        .unwrap_or_else(|_| "state lock poisoned".into());
+    if !error.is_empty() && job.stop_reason.load(Ordering::SeqCst) == STOP_FAILURE {
+        return Err(error);
     }
-    save(&job);
-    job.running.store(false, Ordering::SeqCst);
+    Ok(false)
 }
-fn download_chunk(
+
+fn worker_loop(
+    job: Arc<Live>,
+    queue: Arc<Mutex<VecDeque<usize>>>,
+    client: Arc<Client>,
+    cancellation: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        if job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
+            return;
+        }
+        let ix = loop {
+            if job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
+                return;
+            }
+            if let Some(ix) = take_work(&job, &queue) {
+                break ix;
+            }
+            let queued = queue.lock().map(|q| !q.is_empty()).unwrap_or(false);
+            let active = job
+                .active
+                .lock()
+                .map(|v| v.iter().any(|x| *x))
+                .unwrap_or(false);
+            if !queued && !active {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let (url, chunk, total, ranges, validators) = match job.data.lock() {
+            Ok(data) if ix < data.chunks.len() => (
+                data.url.clone(),
+                data.chunks[ix].clone(),
+                data.total,
+                data.accepts_ranges,
+                validators_for(&data),
+            ),
+            _ => return,
+        };
+        if ranges && total > 0 && chunk.current > chunk.end {
+            if let Ok(mut active) = job.active.lock() {
+                if ix < active.len() {
+                    active[ix] = false;
+                }
+            }
+            continue;
+        }
+        let range = ranges && total > 0 && chunk.end >= chunk.start;
+        let result = runtime().block_on(download_chunk(
+            &job,
+            &client,
+            &url,
+            ix,
+            chunk,
+            range,
+            total,
+            &validators,
+            cancellation.clone(),
+        ));
+        if let Err(error) = result {
+            if error == "__stopped__" {
+                return;
+            }
+            if error == "__range_rejected__" {
+                job.stop_reason.store(STOP_RANGE_REJECTED, Ordering::SeqCst);
+            } else {
+                job.stop_reason.store(STOP_FAILURE, Ordering::SeqCst);
+            }
+            if let Ok(sender) = job.cancellation.lock() {
+                if let Some(sender) = sender.as_ref() {
+                    let _ = sender.send(true);
+                }
+            }
+            if let Ok(mut data) = job.data.lock() {
+                if error == "__range_rejected__" {
+                    data.error = error;
+                } else {
+                    data.status = "failed".into();
+                    data.error = describe_network_error(&error);
+                }
+            }
+            let _ = save(&job);
+            return;
+        }
+        if let Ok(mut active) = job.active.lock() {
+            if ix < active.len() {
+                active[ix] = false;
+            }
+        }
+    }
+}
+
+fn apply_validator_headers(
+    mut request: reqwest::RequestBuilder,
+    validators: &Validators,
+) -> reqwest::RequestBuilder {
+    if let Some(etag) = validators
+        .etag
+        .as_deref()
+        .filter(|v| !v.trim_start().starts_with("W/"))
+    {
+        request = request.header(IF_MATCH, etag);
+    } else if let Some(last_modified) = validators.last_modified.as_deref() {
+        request = request.header(IF_UNMODIFIED_SINCE, last_modified);
+    }
+    request
+}
+
+fn response_changed(response: &reqwest::Response, expected: &Validators) -> bool {
+    let actual = Validators::from_headers(response.headers());
+    (expected.etag.is_some() && actual.etag.is_some() && expected.etag != actual.etag)
+        || (expected.last_modified.is_some()
+            && actual.last_modified.is_some()
+            && expected.last_modified != actual.last_modified)
+}
+
+fn describe_network_error(error: &str) -> String {
+    if error.starts_with("timeout:") {
+        format!("Network timeout: {}", error.trim_start_matches("timeout:"))
+    } else if error.starts_with("network:") {
+        format!("Network failure: {}", error.trim_start_matches("network:"))
+    } else {
+        error.to_owned()
+    }
+}
+
+async fn download_chunk(
     job: &Arc<Live>,
+    client: &Client,
     url: &str,
     index: usize,
-    mut ch: Chunk,
+    mut chunk: Chunk,
     range: bool,
-    known_total: bool,
+    total: u64,
+    validators: &Validators,
+    mut cancellation: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = client.get(url);
+    let requested_start = chunk.current;
+    let requested_end = chunk.end;
+    let mut request = client.get(url);
     if range {
-        req = req.header(RANGE, format!("bytes={}-{}", ch.current, ch.end));
+        request = request.header(RANGE, format!("bytes={requested_start}-{requested_end}"));
     }
-    let mut response = req.send().map_err(|e| e.to_string())?;
-    if range && matches!(response.status().as_u16(), 200 | 400 | 405 | 416 | 501) {
+    let send = apply_validator_headers(request, validators).send();
+    let mut response = tokio::select! {
+        biased;
+        _ = cancellation.changed() => return Err("__stopped__".into()),
+        result = send => result.map_err(map_request_error)?,
+    };
+    if response.status().as_u16() == 412 || response_changed(&response, validators) {
+        return Err("__resource_changed__".into());
+    }
+    if range && response.status().as_u16() == 200 {
         return Err("__range_rejected__".into());
     }
     if !response.status().is_success() {
-        return Err(format!(
-            "HTTP {} / endpoint refused or expired",
-            response.status().as_u16()
-        ));
+        return Err(error_for_status(response.status()));
     }
-    if range && response.status().as_u16() != 206 {
-        return Err("__range_rejected__".into());
+    if range {
+        if response.status().as_u16() != 206 {
+            return Err("__range_rejected__".into());
+        }
+        let content_range = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        if content_range != Some((requested_start, requested_end, total)) {
+            return Err(format!(
+                "Invalid Content-Range for bytes {requested_start}-{requested_end}"
+            ));
+        }
+        let expected_length = requested_end - requested_start + 1;
+        if header_len(response.headers()).is_some_and(|length| length != expected_length) {
+            return Err("Partial response length does not match Content-Range".into());
+        }
+    } else {
+        if response.status().as_u16() != 200 {
+            return Err(format!(
+                "Unexpected HTTP {} for full transfer",
+                response.status().as_u16()
+            ));
+        }
+        if total > 0 && header_len(response.headers()).is_some_and(|length| length != total) {
+            return Err("Remote resource size changed during transfer".into());
+        }
     }
-    let path = dir(&job.data.lock().map_err(|_| "state lock".to_string())?.id).join("payload.part");
-    let mut f = OpenOptions::new()
+    let mut total = total;
+    if !range && total == 0 {
+        if let Some(length) = header_len(response.headers()).filter(|length| *length > 0) {
+            total = length;
+            let mut data = job.data.lock().map_err(|e| e.to_string())?;
+            data.total = length;
+            if let Some(current) = data.chunks.get_mut(index) {
+                current.end = length - 1;
+            }
+            data.stream_eof = false;
+        }
+    }
+
+    let path = job.directory.join("payload.part");
+    let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .open(path)
-        .map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 65536];
-    let mut since = 0u64;
+        .map_err(|e| format!("open partial file: {e}"))?;
+    let mut since_checkpoint = 0u64;
     let mut sample_bytes = 0u64;
     let mut sample_at = Instant::now();
-    if range {
-        if let Ok(mut split) = job.can_split.lock() {
-            if index < split.len() {
-                split[index] = true;
-            }
-        }
-    }
+    let checkpoint_interval = if total > 0 {
+        (chunk.end.saturating_sub(chunk.start).saturating_add(1) / 4)
+            .max(1)
+            .min(1024 * 1024)
+    } else {
+        1024 * 1024
+    };
+
     loop {
-        if job.stopped.load(Ordering::SeqCst) {
+        if job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
             break;
         }
         let (start_byte, end_byte, checkpoints) = {
-            let d = job.data.lock().map_err(|e| e.to_string())?;
-            let c = d.chunks.get(index).ok_or("chunk disappeared")?;
-            (c.start, c.end, c.checkpoints)
+            let data = job.data.lock().map_err(|e| e.to_string())?;
+            let current = data.chunks.get(index).ok_or("chunk disappeared")?;
+            (current.start, current.end, current.checkpoints)
         };
-        ch.start = start_byte;
-        ch.end = end_byte;
-        ch.checkpoints = checkpoints;
-        if range && ch.current > ch.end {
+        chunk.start = start_byte;
+        chunk.end = end_byte;
+        chunk.checkpoints = checkpoints;
+        if range && chunk.current > chunk.end {
             break;
         }
+
+        // Disable splitting while a read is outstanding. This keeps the bytes
+        // currently requested by this worker disjoint from a newly split tail.
         if range {
             if let Ok(mut split) = job.can_split.lock() {
                 if index < split.len() {
@@ -543,42 +1271,68 @@ fn download_chunk(
                 }
             }
         }
-        let read_len = if range {
-            (ch.end.saturating_sub(ch.current).saturating_add(1) as usize).min(buf.len())
+        let remaining = if range || total > 0 {
+            let end = if range { chunk.end } else { total - 1 };
+            if chunk.current > end {
+                0
+            } else {
+                end - chunk.current + 1
+            }
         } else {
-            buf.len()
+            u64::MAX
         };
-        let n = response
-            .read(&mut buf[..read_len])
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            if range {
-                if let Ok(mut split) = job.can_split.lock() {
-                    if index < split.len() {
-                        split[index] = true;
-                    }
-                }
+        if total > 0 && !range && remaining == 0 {
+            // Probe one byte past the advertised end: extra payload is a bad
+            // response, not a completed download.
+            let extra = next_body_chunk(&mut response, &mut cancellation).await?;
+            if extra.is_some() {
+                return Err("Response exceeded the advertised file size".into());
             }
             break;
         }
-        f.seek(SeekFrom::Start(ch.current))
+        let bytes = next_body_chunk(&mut response, &mut cancellation).await?;
+        if *cancellation.borrow() || job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
+            return Err("__stopped__".into());
+        }
+        let Some(bytes) = bytes else {
+            if total > 0 && chunk.current <= if range { chunk.end } else { total - 1 } {
+                return Err("Response ended before all expected bytes were received".into());
+            }
+            if !range {
+                if let Ok(mut data) = job.data.lock() {
+                    data.stream_eof = true;
+                }
+            }
+            break;
+        };
+        let count = bytes.len();
+        if remaining != u64::MAX && count as u64 > remaining {
+            return Err("Response exceeded the requested byte interval".into());
+        }
+        let file_guard = job.file_lock.lock().map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(chunk.current))
             .map_err(|e| e.to_string())?;
-        f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        ch.current += n as u64;
-        since += n as u64;
-        sample_bytes += n as u64;
-        let done = ch.current - ch.start;
-        let span = ch.end.saturating_sub(ch.start).saturating_add(1);
-        if known_total {
+        file.write_all(&bytes)
+            .map_err(|e| format!("write partial file: {e}"))?;
+        chunk.current = chunk
+            .current
+            .checked_add(count as u64)
+            .ok_or("byte position overflow")?;
+        since_checkpoint = since_checkpoint.saturating_add(count as u64);
+        sample_bytes = sample_bytes.saturating_add(count as u64);
+        let span = chunk.end.saturating_sub(chunk.start).saturating_add(1);
+        let done = chunk.current.saturating_sub(chunk.start);
+        if total > 0 {
             for q in 1..=4 {
                 if (done as u128) * 4 >= (span as u128) * q as u128 {
-                    ch.checkpoints[q - 1] = true;
+                    chunk.checkpoints[q - 1] = true;
                 }
             }
         }
-        if let Ok(mut d) = job.data.lock() {
-            d.chunks[index] = ch.clone();
-            d.downloaded = d
+        {
+            let mut data = job.data.lock().map_err(|e| e.to_string())?;
+            data.chunks[index] = chunk.clone();
+            data.downloaded = data
                 .chunks
                 .iter()
                 .map(|c| c.current.saturating_sub(c.start))
@@ -586,10 +1340,10 @@ fn download_chunk(
             let elapsed = sample_at.elapsed().as_secs_f64();
             if elapsed > 0.0 {
                 let instant = sample_bytes as f64 / elapsed;
-                d.speed = if d.speed == 0.0 {
+                data.speed = if data.speed == 0.0 {
                     instant
                 } else {
-                    0.75 * d.speed + 0.25 * instant
+                    0.75 * data.speed + 0.25 * instant
                 };
             }
         }
@@ -600,83 +1354,104 @@ fn download_chunk(
                 }
             }
         }
-        if known_total && since >= (span / 4).max(1) {
-            save(job);
-            since = 0;
+        if since_checkpoint >= checkpoint_interval {
+            file.sync_data()
+                .map_err(|e| format!("sync partial file: {e}"))?;
+            save(job)?;
+            since_checkpoint = 0;
             sample_bytes = 0;
             sample_at = Instant::now();
         }
+        drop(file_guard);
+    }
+    {
+        let _file_guard = job.file_lock.lock().map_err(|e| e.to_string())?;
+        file.sync_data()
+            .map_err(|e| format!("sync partial file: {e}"))?;
     }
     let final_end = job
         .data
         .lock()
-        .ok()
-        .and_then(|d| d.chunks.get(index).map(|c| c.end))
-        .unwrap_or(ch.end);
-    if range && !job.stopped.load(Ordering::SeqCst) && ch.current <= final_end {
+        .map_err(|e| e.to_string())?
+        .chunks
+        .get(index)
+        .map(|c| c.end)
+        .unwrap_or(chunk.end);
+    if range && job.stop_reason.load(Ordering::SeqCst) == STOP_NONE && chunk.current <= final_end {
         return Err("Response ended before the requested byte range completed".into());
     }
     Ok(())
 }
+
+async fn next_body_chunk(
+    response: &mut reqwest::Response,
+    cancellation: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<Vec<u8>>, String> {
+    tokio::select! {
+        biased;
+        _ = cancellation.changed() => Err("__stopped__".into()),
+        result = response.chunk() => result.map(|chunk| chunk.map(|bytes| bytes.to_vec())).map_err(map_request_error),
+    }
+}
+
+fn map_request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        format!("timeout: {error}")
+    } else {
+        format!("network: {error}")
+    }
+}
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_start(
-    mut e: JNIEnv,
+pub extern "system" fn Java_com_dm_app_NativeEngine_start<'a>(
+    mut e: JNIEnv<'a>,
     _: JClass,
-    id: JString,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
         let x = j.clone();
-        thread::spawn(move || run(x));
+        schedule_run(x, false);
         out(&mut e, "ok".into())
     } else {
         out(&mut e, "missing".into())
     }
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_pause(
-    mut e: JNIEnv,
+pub extern "system" fn Java_com_dm_app_NativeEngine_pause<'a>(
+    mut e: JNIEnv<'a>,
     _: JClass,
-    id: JString,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
-        j.stopped.store(true, Ordering::SeqCst);
-        if let Ok(mut d) = j.data.lock() {
-            d.status = "paused".into();
-        }
-        save(&j);
+        request_stop(&j, STOP_PAUSE);
     }
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_resume(
-    mut e: JNIEnv,
+pub extern "system" fn Java_com_dm_app_NativeEngine_resume<'a>(
+    mut e: JNIEnv<'a>,
     _: JClass,
-    id: JString,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
         let x = j.clone();
-        thread::spawn(move || run(x));
+        schedule_run(x, true);
         out(&mut e, "ok".into())
     } else {
         out(&mut e, "missing".into())
     }
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_cancel(
-    mut e: JNIEnv,
+pub extern "system" fn Java_com_dm_app_NativeEngine_cancel<'a>(
+    mut e: JNIEnv<'a>,
     _: JClass,
-    id: JString,
+    id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
     if let Some(j) = get(&s) {
-        j.stopped.store(true, Ordering::SeqCst);
-        if let Ok(mut d) = j.data.lock() {
-            d.status = "cancelled".into();
-        }
-        save(&j);
+        request_stop(&j, STOP_CANCEL);
     }
     out(&mut e, "ok".into())
 }
@@ -700,16 +1475,12 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_shutdown(
     mut e: JNIEnv,
     _: JClass,
 ) -> jni::sys::jstring {
-    if let Ok(m) = jobs().lock() {
-        for j in m.values() {
-            j.stopped.store(true, Ordering::SeqCst);
-            if let Ok(mut d) = j.data.lock() {
-                if d.status == "downloading" {
-                    d.status = "interrupted".into();
-                }
-            }
-            save(j);
-        }
+    let active = jobs()
+        .lock()
+        .map(|map| map.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for job in active {
+        request_stop(&job, STOP_SHUTDOWN);
     }
     out(&mut e, "ok".into())
 }
@@ -722,6 +1493,10 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_clearFinished(
         let ids = m
             .iter()
             .filter_map(|(id, j)| {
+                let running = j.control.lock().ok()?.running;
+                if running {
+                    return None;
+                }
                 j.data
                     .lock()
                     .ok()
@@ -732,9 +1507,476 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_clearFinished(
             })
             .collect::<Vec<_>>();
         for id in ids {
-            m.remove(&id);
-            let _ = fs::remove_dir_all(dir(&id));
+            if let Some(job) = m.remove(&id) {
+                let _ = fs::remove_dir_all(&job.directory);
+            }
         }
     }
     out(&mut e, "ok".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn serve(response: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{address}/file")
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut byte = [0u8; 1];
+        while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 16 * 1024 {
+            if stream.read(&mut byte).unwrap_or(0) == 0 {
+                break;
+            }
+            bytes.push(byte[0]);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn test_live(directory: PathBuf, url: String, total: u64, ranges: bool) -> Arc<Live> {
+        fs::create_dir_all(&directory).unwrap();
+        Arc::new(Live {
+            data: Mutex::new(Transfer {
+                id: "test".into(),
+                url,
+                name: "test.bin".into(),
+                total,
+                accepts_ranges: ranges,
+                downloaded: 0,
+                speed: 0.0,
+                status: "queued".into(),
+                error: String::new(),
+                chunks: make_chunks(total, 1),
+                resumable: true,
+                workers: 1,
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                stream_eof: false,
+            }),
+            directory,
+            stop_reason: AtomicU8::new(STOP_NONE),
+            control: Mutex::new(RunControl::default()),
+            run_done: Condvar::new(),
+            cancellation: Mutex::new(None),
+            file_lock: Mutex::new(()),
+            active: Mutex::new(Vec::new()),
+            can_split: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn run_chunk(
+        job: &Arc<Live>,
+        client: &Client,
+        url: &str,
+        chunk: Chunk,
+        range: bool,
+        total: u64,
+        validators: &Validators,
+    ) -> Result<(), String> {
+        let (_sender, receiver) = tokio::sync::watch::channel(false);
+        runtime().block_on(download_chunk(
+            job, client, url, 0, chunk, range, total, validators, receiver,
+        ))
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(condition(), "condition did not become true before timeout");
+    }
+
+    fn make_slow_server(
+        listener: TcpListener,
+        release: std::sync::mpsc::Receiver<()>,
+        resumed: bool,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let (mut initial, _) = listener.accept().unwrap();
+            let first_request = read_request(&mut initial);
+            assert!(first_request
+                .to_ascii_lowercase()
+                .contains("range: bytes=0-11"));
+            initial
+                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-11/12\r\nContent-Length: 12\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabc")
+                .unwrap();
+            initial.flush().unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(4));
+            let _ = initial.write_all(b"defghijkl");
+            drop(initial);
+            if !resumed {
+                return;
+            }
+
+            let (mut head, _) = listener.accept().unwrap();
+            assert!(read_request(&mut head).starts_with("HEAD "));
+            head.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").unwrap();
+            let (mut probe, _) = listener.accept().unwrap();
+            let request = read_request(&mut probe);
+            assert!(request.to_ascii_lowercase().contains("range: bytes=0-0"));
+            probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/12\r\nContent-Length: 1\r\nETag: \"v1\"\r\nConnection: close\r\n\r\na").unwrap();
+            let (mut resumed_request, _) = listener.accept().unwrap();
+            let request = read_request(&mut resumed_request);
+            assert!(request.to_ascii_lowercase().contains("range: bytes=3-11"));
+            resumed_request.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-11/12\r\nContent-Length: 9\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ndefghijkl").unwrap();
+        })
+    }
+
+    #[test]
+    fn content_range_parser_rejects_malformed_and_unsatisfied_ranges() {
+        assert_eq!(parse_content_range("bytes 3-7/12"), Some((3, 7, 12)));
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, 0, 1)));
+        assert_eq!(parse_content_range("bytes 7-3/12"), None);
+        assert_eq!(parse_content_range("bytes 0-12/12"), None);
+        assert_eq!(parse_content_range("bytes */12"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+    }
+
+    #[test]
+    fn transport_errors_keep_timeout_and_network_failure_distinct() {
+        assert_eq!(
+            describe_network_error("timeout:operation timed out"),
+            "Network timeout: operation timed out"
+        );
+        assert_eq!(
+            describe_network_error("network:connection reset"),
+            "Network failure: connection reset"
+        );
+    }
+
+    #[test]
+    fn chunk_layout_is_contiguous_and_covers_total_exactly() {
+        for total in [1, 2, 7, 101, u32::MAX as u64 + 5] {
+            let chunks = make_chunks(total, 8);
+            assert_eq!(chunks.first().unwrap().start, 0);
+            assert_eq!(chunks.last().unwrap().end, total - 1);
+            for pair in chunks.windows(2) {
+                assert_eq!(pair[0].end + 1, pair[1].start);
+            }
+            assert!(chunks.len() <= 8);
+        }
+    }
+
+    #[test]
+    fn probe_falls_back_when_head_is_unsupported_and_validates_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for (status, headers, body) in [
+                ("405 Method Not Allowed", "", ""),
+                ("206 Partial Content", "Content-Range: bytes 0-0/4\r\nContent-Length: 1\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n", "a"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                if request.starts_with("GET ") { assert!(request.to_ascii_lowercase().contains("range: bytes=0-0")); }
+                write!(stream, "HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n{body}").unwrap();
+            }
+        });
+        let url = format!("http://{address}/file");
+        let info = runtime()
+            .block_on(probe_with(
+                &build_client(Duration::from_secs(2)).unwrap(),
+                &url,
+            ))
+            .unwrap();
+        assert_eq!(info.total, 4);
+        assert!(info.accepts_ranges);
+        assert_eq!(info.validators.etag.as_deref(), Some("\"v1\""));
+    }
+
+    #[test]
+    fn probe_follows_redirects_for_head_and_range_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let target =
+                    request.starts_with("HEAD /target") || request.starts_with("GET /target");
+                if !target {
+                    stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else if request.starts_with("HEAD ") {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\nETag: \"v1\"\r\nConnection: close\r\n\r\na").unwrap();
+                }
+            }
+        });
+        let url = format!("http://{address}/redirect");
+        let info = runtime().block_on(probe(&url)).unwrap();
+        assert_eq!(info.total, 4);
+        assert!(info.accepts_ranges);
+    }
+
+    #[test]
+    fn invalid_partial_response_is_rejected_without_writing_payload() {
+        let url = serve(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-3/4\r\nContent-Length: 3\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nbcd");
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url, 4, true);
+        let url = job.data.lock().unwrap().url.clone();
+        let result = run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(4, 1).remove(0),
+            true,
+            4,
+            &Validators {
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+            },
+        );
+        assert!(result.unwrap_err().contains("Invalid Content-Range"));
+        assert!(!directory.join("payload.part").exists());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn valid_partial_response_writes_only_the_requested_bytes() {
+        let url = serve(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ntest");
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url, 4, true);
+        let url = job.data.lock().unwrap().url.clone();
+        run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(4, 1).remove(0),
+            true,
+            4,
+            &Validators {
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(directory.join("payload.part")).unwrap(), b"test");
+        assert_eq!(job.data.lock().unwrap().downloaded, 4);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn rejected_range_falls_back_to_a_sequential_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for (expected_range, response) in [
+                (true, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ntest".as_slice()),
+                (false, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ntest".as_slice()),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                assert_eq!(request.to_ascii_lowercase().contains("range: bytes="), expected_range);
+                stream.write_all(response).unwrap();
+            }
+        });
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), format!("http://{address}/file"), 4, true);
+        {
+            let mut data = job.data.lock().unwrap();
+            data.etag = Some("\"v1\"".into());
+            data.accepts_ranges = true;
+        }
+        schedule_run(job.clone(), false);
+        wait_until(|| {
+            !job.control.lock().unwrap().running && job.data.lock().unwrap().status == "completed"
+        });
+        server.join().unwrap();
+        assert_eq!(fs::read(directory.join("payload.part")).unwrap(), b"test");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn truncated_response_does_not_advance_to_completion() {
+        let url = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabc",
+        );
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url, 5, false);
+        let url = job.data.lock().unwrap().url.clone();
+        let result = run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(5, 1).remove(0),
+            false,
+            5,
+            &Validators::default(),
+        );
+        assert!(result.is_err());
+        assert_eq!(job.data.lock().unwrap().downloaded, 3);
+        assert_ne!(job.data.lock().unwrap().status, "completed");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn recovery_rejects_checkpoint_past_partial_file_and_restarts() {
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("payload.part"), b"abc").unwrap();
+        let mut transfer = Transfer {
+            id: "test".into(),
+            url: "http://localhost/file".into(),
+            name: "test.bin".into(),
+            total: 8,
+            accepts_ranges: true,
+            downloaded: 6,
+            speed: 1.0,
+            status: "downloading".into(),
+            error: String::new(),
+            chunks: vec![Chunk {
+                start: 0,
+                end: 7,
+                current: 6,
+                checkpoints: [true; 4],
+            }],
+            resumable: true,
+            workers: 99,
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            stream_eof: false,
+        };
+        validate_saved_transfer(&mut transfer, &directory).unwrap();
+        assert_eq!(transfer.status, "interrupted");
+        assert_eq!(transfer.downloaded, 0);
+        assert_eq!(transfer.workers, 8);
+        assert_eq!(transfer.chunks[0].current, 0);
+        assert_eq!(
+            fs::metadata(directory.join("payload.part")).unwrap().len(),
+            0
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn unknown_length_stream_completes_only_after_eof() {
+        let url = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url, 0, false);
+        let url = job.data.lock().unwrap().url.clone();
+        run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(0, 1).remove(0),
+            false,
+            0,
+            &Validators::default(),
+        )
+        .unwrap();
+        let data = job.data.lock().unwrap();
+        assert!(data.stream_eof);
+        assert_eq!(data.downloaded, 5);
+        assert_eq!(fs::read(directory.join("payload.part")).unwrap(), b"hello");
+        drop(data);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn pause_during_slow_transfer_waits_for_workers_and_prevents_later_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = make_slow_server(listener, release_rx, false);
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(
+            directory.clone(),
+            format!("http://{address}/file"),
+            12,
+            true,
+        );
+        schedule_run(job.clone(), false);
+        wait_until(|| job.data.lock().unwrap().downloaded >= 3);
+
+        request_stop(&job, STOP_PAUSE);
+        assert_eq!(job.data.lock().unwrap().status, "paused");
+        assert!(!job.control.lock().unwrap().running);
+        let paused_bytes = fs::read(directory.join("payload.part")).unwrap();
+        assert_eq!(paused_bytes, b"abc");
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            fs::read(directory.join("payload.part")).unwrap(),
+            paused_bytes
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn cancel_during_slow_transfer_stops_workers_and_removes_partial_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = make_slow_server(listener, release_rx, false);
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(
+            directory.clone(),
+            format!("http://{address}/file"),
+            12,
+            true,
+        );
+        schedule_run(job.clone(), false);
+        wait_until(|| job.data.lock().unwrap().downloaded >= 3);
+
+        request_stop(&job, STOP_CANCEL);
+        assert_eq!(job.data.lock().unwrap().status, "cancelled");
+        assert!(!job.control.lock().unwrap().running);
+        assert!(!directory.join("payload.part").exists());
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        thread::sleep(Duration::from_millis(60));
+        assert!(!directory.join("payload.part").exists());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn resumed_transfer_restarts_at_saved_offset_without_duplicate_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = make_slow_server(listener, release_rx, true);
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(
+            directory.clone(),
+            format!("http://{address}/file"),
+            12,
+            true,
+        );
+        schedule_run(job.clone(), false);
+        wait_until(|| job.data.lock().unwrap().downloaded >= 3);
+        request_stop(&job, STOP_PAUSE);
+        assert_eq!(fs::read(directory.join("payload.part")).unwrap(), b"abc");
+
+        schedule_run(job.clone(), true);
+        release_tx.send(()).unwrap();
+        wait_until(|| {
+            !job.control.lock().unwrap().running && job.data.lock().unwrap().status == "completed"
+        });
+        server.join().unwrap();
+        assert_eq!(
+            fs::read(directory.join("payload.part")).unwrap(),
+            b"abcdefghijkl"
+        );
+        assert_eq!(job.data.lock().unwrap().downloaded, 12);
+        let _ = fs::remove_dir_all(directory);
+    }
 }
