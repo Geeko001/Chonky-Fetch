@@ -108,7 +108,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable private fun Header(eyebrow:String,title:String,onBack:()->Unit){Row(Modifier.fillMaxWidth().padding(top=20.dp,bottom=22.dp),verticalAlignment=Alignment.CenterVertically){IconButton(onClick=onBack){Icon(Icons.Default.ArrowBack,"Back",tint=Muted)};Column{Text(eyebrow,color=Cyan,fontFamily=FontFamily.Monospace,fontSize=10.sp);Text(title,color=Ink,fontSize=23.sp,fontWeight=FontWeight.SemiBold)}}}
-private fun labelStyle()=MaterialTheme.typography.labelMedium.copy(fontFamily=FontFamily.Monospace,letterSpacing=1.sp)
+@Composable private fun labelStyle()=MaterialTheme.typography.labelMedium.copy(fontFamily=FontFamily.Monospace,letterSpacing=1.sp)
 @Composable private fun SettingCard(content:@Composable ColumnScope.()->Unit){Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).border(1.dp,PanelHigh,RoundedCornerShape(14.dp)).padding(16.dp),content=content)}
 private fun statusLabel(d:DownloadUi)=if(d.error.contains("404"))"404 / EXPIRED" else d.status.uppercase()
 private fun statusColor(d:DownloadUi)=when(d.status){"completed"->Green;"failed"->Red;"downloading"->Cyan;else->Amber}
