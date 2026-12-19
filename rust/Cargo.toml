@@ -9,7 +9,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 jni = "0.21"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Direct dependency: the transfer loop uses a shared runtime and watch-based I/O cancellation.
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
