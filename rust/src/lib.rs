@@ -418,9 +418,10 @@ fn corrupt_state_placeholder(id: String, directory: &PathBuf) -> Transfer {
     }
 }
 #[no_mangle]
+// Tie JNI object lifetimes to the environment lifetime, matching jni 0.21's API.
 pub extern "system" fn Java_com_dm_app_NativeEngine_init<'a>(
     mut e: JNIEnv<'a>,
-    _: JClass,
+    _: JClass<'a>,
     path: JString<'a>,
 ) -> jni::sys::jstring {
     if ROOT.get().is_some() {
@@ -486,7 +487,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_init<'a>(
 #[no_mangle]
 pub extern "system" fn Java_com_dm_app_NativeEngine_probe<'a>(
     mut e: JNIEnv<'a>,
-    _: JClass,
+    _: JClass<'a>,
     url: JString<'a>,
 ) -> jni::sys::jstring {
     let u = jstr(&mut e, url);
@@ -503,7 +504,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_probe<'a>(
 #[no_mangle]
 pub extern "system" fn Java_com_dm_app_NativeEngine_create<'a>(
     mut e: JNIEnv<'a>,
-    _: JClass,
+    _: JClass<'a>,
     url: JString<'a>,
     name: JString<'a>,
     workers: jni::sys::jint,
@@ -1404,7 +1405,7 @@ fn map_request_error(error: reqwest::Error) -> String {
 #[no_mangle]
 pub extern "system" fn Java_com_dm_app_NativeEngine_start<'a>(
     mut e: JNIEnv<'a>,
-    _: JClass,
+    _: JClass<'a>,
     id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
@@ -1419,7 +1420,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_start<'a>(
 #[no_mangle]
 pub extern "system" fn Java_com_dm_app_NativeEngine_pause<'a>(
     mut e: JNIEnv<'a>,
-    _: JClass,
+    _: JClass<'a>,
     id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
@@ -1431,7 +1432,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_pause<'a>(
 #[no_mangle]
 pub extern "system" fn Java_com_dm_app_NativeEngine_resume<'a>(
     mut e: JNIEnv<'a>,
-    _: JClass,
+    _: JClass<'a>,
     id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
@@ -1446,7 +1447,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_resume<'a>(
 #[no_mangle]
 pub extern "system" fn Java_com_dm_app_NativeEngine_cancel<'a>(
     mut e: JNIEnv<'a>,
-    _: JClass,
+    _: JClass<'a>,
     id: JString<'a>,
 ) -> jni::sys::jstring {
     let s = jstr(&mut e, id);
@@ -1456,9 +1457,9 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_cancel<'a>(
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_list(
-    mut e: JNIEnv,
-    _: JClass,
+pub extern "system" fn Java_com_dm_app_NativeEngine_list<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
 ) -> jni::sys::jstring {
     let a = jobs()
         .lock()
@@ -1471,9 +1472,9 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_list(
     out(&mut e, json(a))
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_shutdown(
-    mut e: JNIEnv,
-    _: JClass,
+pub extern "system" fn Java_com_dm_app_NativeEngine_shutdown<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
 ) -> jni::sys::jstring {
     let active = jobs()
         .lock()
@@ -1485,9 +1486,9 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_shutdown(
     out(&mut e, "ok".into())
 }
 #[no_mangle]
-pub extern "system" fn Java_com_dm_app_NativeEngine_clearFinished(
-    mut e: JNIEnv,
-    _: JClass,
+pub extern "system" fn Java_com_dm_app_NativeEngine_clearFinished<'a>(
+    mut e: JNIEnv<'a>,
+    _: JClass<'a>,
 ) -> jni::sys::jstring {
     if let Ok(mut m) = jobs().lock() {
         let ids = m
@@ -1801,6 +1802,71 @@ mod tests {
         });
         server.join().unwrap();
         assert_eq!(fs::read(directory.join("payload.part")).unwrap(), b"test");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn changed_remote_validator_discards_old_partial_progress() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                if request.starts_with("HEAD ") {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\nETag: \"v2\"\r\nConnection: close\r\n\r\na").unwrap();
+                }
+            }
+        });
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), format!("http://{address}/file"), 4, true);
+        fs::write(directory.join("payload.part"), b"old!").unwrap();
+        {
+            let mut data = job.data.lock().unwrap();
+            data.status = "paused".into();
+            data.etag = Some("\"v1\"".into());
+            data.chunks[0].current = 4;
+            data.downloaded = 4;
+        }
+        let (_sender, receiver) = tokio::sync::watch::channel(false);
+        runtime()
+            .block_on(reconcile_remote(&job, receiver))
+            .unwrap();
+        server.join().unwrap();
+        let data = job.data.lock().unwrap();
+        assert_eq!(data.downloaded, 0);
+        assert_eq!(
+            data.error,
+            "Remote resource changed or could not be validated; restarted from the beginning"
+        );
+        assert_eq!(data.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(
+            fs::metadata(directory.join("payload.part")).unwrap().len(),
+            0
+        );
+        drop(data);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn oversized_partial_response_is_rejected_before_writing() {
+        let url = serve(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 5\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nextra");
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url, 4, true);
+        let url = job.data.lock().unwrap().url.clone();
+        let result = run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(4, 1).remove(0),
+            true,
+            4,
+            &Validators::default(),
+        );
+        assert!(result.unwrap_err().contains("Partial response length"));
+        assert!(!directory.join("payload.part").exists());
         let _ = fs::remove_dir_all(directory);
     }
 
