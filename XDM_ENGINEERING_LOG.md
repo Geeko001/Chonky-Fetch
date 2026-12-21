@@ -142,8 +142,169 @@
 
 ### Deferred / blocked
 
+## 2026-12-21 — Direct-resource validation and platform-page handling
+
+### Starting state for this continuation
+
+- Branch: `main`; HEAD: `7cff8b4` (`Document xDM implementation handoff`). Existing unstaged source and handoff edits were preserved. No staging, commit, push, reset, or discard was performed.
+- No Android SDK/NDK setup or APK build was attempted, as explicitly requested. `javac` is present, but `kotlinc` and a usable Android build environment are not available; Kotlin compilation and Android/device behavior remain unverified.
+- The reported phone response headers, final URL, and saved payload were not supplied. A 1.4 MB HTML response is plausible from the prior completion rules, but that exact payload identity is **not proven**.
+
+### Issue: Successful HTML responses could be accepted as unknown-length downloads
+
+**Milestone:** 1
+
+**Severity:** High
+
+**File and function:** `rust/src/lib.rs`, `probe_with`, `download_chunk`
+
+**Problem:** A successful HTTP response with no known size could be treated as complete at EOF without proving that the response was a direct file resource. Webpage responses were not consistently rejected, and a misleading binary Content-Type could avoid header-only detection.
+
+**Root cause:** Probe and transfer completion previously trusted transport success and EOF too strongly and did not inspect the actual response prefix in all relevant paths.
+
+**Impact:** A webpage response could be saved as a small unknown-size payload and shown as completed, even though it was not the requested media resource.
+
+**Fix implemented:** Probe now captures final URL, MIME type and Content-Disposition filename; rejects HTML page responses and HLS/DASH manifests; follows redirects; and inspects a response prefix when headers do not identify an explicit HTML file download. The transfer worker independently inspects the first response chunk before creating/writing the partial payload, including responses mislabeled as `application/octet-stream`. Explicit `.html`/`.htm` and attachment downloads remain possible. Error mapping distinguishes common HTTP, DNS, TLS, timeout and network failures without echoing signed URLs.
+
+**Regression test:** Added coverage for HTML with HTTP 200, unknown-length HTML, mislabeled HTML at transfer time, valid binary HTTP 200 when Range is ignored, unknown-length binary stream, explicit HTML file preservation, redirects, metadata extraction, and status/error categorization.
+
+**Verification:** `cargo test --manifest-path rust/Cargo.toml`: **25 passed, 0 failed**. `cargo check --manifest-path rust/Cargo.toml`, `cargo fmt --manifest-path rust/Cargo.toml --check`, and `git diff --check` passed after the final Rust changes.
+
+**Remaining limitation:** MIME and short-prefix checks cannot prove semantic identity for every server; only a legitimate source resolver can map a platform webpage to its actual media resource. No response from the user's phone was captured for byte-for-byte diagnosis.
+
+### Issue: Unknown-length transfer chunk details could report an impossible 0–0 interval
+
+**Milestone:** 1 / 6
+
+**Severity:** Medium
+
+**File and function:** `rust/src/lib.rs`, `download_chunk`, `validate_saved_transfer`; `MainActivity.kt`, details and download card rendering
+
+**Problem:** Unknown-size streams began with a placeholder end offset of zero, while `current` increased with received bytes. The UI could render a zero-byte chunk even when bytes had arrived, and unknown totals could resemble a completed percentage.
+
+**Root cause:** The unknown-length stream used a fixed-size chunk representation without updating its displayed end boundary; the UI treated the zero sentinel as a real total.
+
+**Impact:** The details screen could show `0–0` beside a nonzero downloaded count and imply misleading progress.
+
+**Fix implemented:** Unknown-size chunk `end` now tracks the last actual byte written and is reconstructed from the persisted current offset on recovery. The UI shows an indeterminate progress bar and actual received bytes when total is unknown, hides chunk breakdown, and does not render a percentage. Completed transfers no longer get Resume; failed transfers get Retry. Publication status and retry are surfaced separately from transfer completion.
+
+**Regression test:** Unknown-length completion checks `current == 5` and `end == 4`; recovery checks reconstructed end offset against persisted byte count.
+
+**Verification:** Covered by the 25 passing Rust tests. Android UI rendering is source-reviewed only; Kotlin compilation and device verification were not performed.
+
+**Remaining limitation:** No Kotlin unit/instrumentation harness is available in this checkout without Android build infrastructure.
+
+### Source-adapter scope and platform status
+
+- Added `SourceAdapters.kt` with a registry boundary. It recognizes YouTube, Facebook, Instagram and X/Twitter page hosts and returns an explicit unsupported-page decision instead of creating a false direct-file transfer. Other valid HTTP/HTTPS URLs continue through the generic probe and transfer path.
+- No platform adapter resolves media resources. These platforms are **not supported for media resolution**; URL recognition is not evidence of downloadable media access. No scraping, session harvesting, access-control bypass, DRM bypass, or fake quality options were added. Media selection UI and OAuth/API flows remain unimplemented.
+- HLS/DASH manifests are rejected with a specific unsupported message rather than saved as if they were a single media file. FTP, SFTP and BitTorrent are not implemented.
+
+### Final verification and current file state
+
+- Final Rust verification: `cargo test --manifest-path rust/Cargo.toml` — 25 passed; `cargo check --manifest-path rust/Cargo.toml` — passed; `cargo fmt --manifest-path rust/Cargo.toml --check` — passed; `git diff --check` — passed.
+- Android compile, GitHub Actions workflow, and physical-device testing were not run in this turn. The user will build through GitHub Actions and test on their phone.
+- Modified tracked paths: `XDM_CODEX_HANDOFF.md`, `app/src/main/AndroidManifest.xml`, `app/src/main/java/com/dm/app/DownloadService.kt`, `app/src/main/java/com/dm/app/MainActivity.kt`, `rust/src/lib.rs`. Added untracked source path: `app/src/main/java/com/dm/app/SourceAdapters.kt`. This log is now updated. All remain unstaged and uncommitted.
+- Current milestone assessment: Rust direct HTTP engine **HOST VERIFIED**; Android background execution and publication **IMPLEMENTED, Android build/device verification pending**; platform media resolution **NOT STARTED/BLOCKED pending legitimate authorized access paths**; persistent queue, Share Sheet and media selection remain future work.
+
+### Prior deferred / blocked items
+
 - Build and package ARM64 native library and APK in GitHub Actions; inspect the actual CI result before claiming Android compilation.
 - Test service lifecycle, notification and MediaStore behavior on a device/emulator.
 - Add Android-level tests for retry idempotency, interrupted publication, cancellation/publication ordering, legacy permission and service teardown.
 - Verify the API 26–28 legacy path and API 29+ MediaStore path against real Android providers; the current environment cannot execute either path.
 - Kotlin-owned persistent queue/history and global scheduler remain Milestone 4 and are out of scope here.
+
+## 2026-12-21 — Final Milestone 1 source and host audit
+
+### Repository state at audit start
+
+- Working directory: `C:\Users\somet\Desktop\XtremeDownloadManager [Xdm]`; branch `main`; HEAD `7cff8b4762e3c0d288b252a5026540546ed03d1e`; remote tracking branch `origin/main` at the same HEAD.
+- No staged changes or unmerged index entries. Existing unstaged edits were preserved. Tracked modifications at audit start: handoff, manifest, DownloadService, MainActivity, Rust engine; untracked `SourceAdapters.kt`. No reset, checkout, stage, commit or push was performed.
+- Conflict-marker search found no markers. No Cargo manifest or lockfile change was required by this audit.
+
+### Pipeline review
+
+- URL intake: Compose and `SourceAdapterRegistry.resolve` trim/validate HTTP(S), preserve query data, encode literal spaces, and reject known platform page hosts without a resolver. Direct HTTP URLs proceed to service probing. Kotlin URL parsing and platform recognition are source-inspected, not Kotlin-test verified.
+- Inspection: JNI `NativeEngine.probe` calls Rust `probe`, which performs HEAD as metadata hint and GET with `Range: bytes=0-1023`, follows Reqwest redirects, validates `206 Content-Range`, records final URL/MIME/filename/validators, and returns JSON. If Range is ignored with `200`, the probe uses available GET length and marks range unsupported.
+- Strategy/state: JNI `create` probes again, clamps worker count to 1–8, uses multiple chunks only for known-size range resources with a pin-capable validator, then stores Rust-owned state under the app-private directory. Unknown-size and non-ranged resources use one stream chunk.
+- Transfer: `run_pass` owns a bounded worker set; each requested range is strictly checked against status, offsets, total and advertised length. File writes seek to byte offsets under a file lock. Failed range support resets partial payload before sequential fallback. Pinned ranged workers retry transport timeout/connect/network failures at the saved in-memory offset, at most two retries; HTTP status errors and sequential/unpinned failures are surfaced rather than automatically retried.
+- Integrity/completion: known-size transfer completion requires every chunk to cover its interval and aggregate bytes to equal total. Unknown-size completion requires observed EOF. Truncated and oversized bodies fail. The engine verifies lengths, not cryptographic content identity; actual output byte equality is verified in tests, but no expected source checksum exists in production.
+- Persistence/control: Rust checkpoints are serialized to a synced temp file then renamed. Pause/cancel wait on running work and synchronize or remove the payload. Resume re-probes and only preserves progress when size, validators and range support match. Unknown-size interrupted progress is restarted safely because it cannot resume by range. JNI JSON list state is consumed by Kotlin service/UI. Android publication remains separate from Rust completion.
+
+### Audit corrections and tests
+
+- Preserved `text/plain` downloads even when the first text bytes look HTML-like; HTML sniffing now runs for absent or generic binary MIME types while HTML MIME is rejected unless explicitly downloaded. Added probe and actual transfer regressions for this case.
+- Added HLS and DASH manifest rejection tests, empty successful response test, two-worker range assembly test comparing a deterministic 16 KiB output byte-for-byte, pinned-range interruption/retry test verifying the resumed offset and `If-Match`, and checkpoint save/read/validate round-trip test.
+- Added a probe test distinguishing malformed URLs from unsupported protocols.
+- Clippy revealed path arguments expressed as `&PathBuf`, manual clamp patterns, and implicit partial-file truncation behavior. These were corrected. The chunk worker retains a local `too_many_arguments` allowance for its explicit runtime context.
+- Existing test areas reviewed: HTML and MIME handling; binary and unknown-size probes; redirects/HEAD fallback; strict range validation; sequential fallback; parallel byte assembly; split interval coverage; pause; cancel; resumed offsets; changed resource validators; checkpoint validation and serialization; truncation/oversize; empty EOF; actionable status/network errors.
+
+### Final verification
+
+- `cargo test --manifest-path rust/Cargo.toml`: **33 passed, 0 failed**.
+- `cargo check --manifest-path rust/Cargo.toml`: passed.
+- `cargo fmt --manifest-path rust/Cargo.toml --check`: passed.
+- `cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings`: passed.
+- `git diff --check`: passed.
+- Parallel transfer fixture output was compared directly to the deterministic expected bytes. No SHA-256 was calculated; exact byte equality is the recorded evidence.
+- JNI names and Kotlin declarations were source-compared: all current `NativeEngine` methods have corresponding `Java_com_dm_app_NativeEngine_*` exports with compatible primitive/String argument shapes. The JNI library was not built or called from Kotlin.
+- Kotlin command/result flow, UI status rendering, service lifecycle, manifest permissions/type and publication source were inspected. These are not runtime checks. No Android Gradle task, APK build, GitHub Actions workflow, Android device or emulator was run.
+
+### Final status and limitations
+
+- Milestone 1 direct HTTP/HTTPS engine: **HOST VERIFIED** against the listed controlled host tests. The result does not establish Android JNI packaging or real-server/device operation.
+- Known limits: automatic retry is restricted to pinned byte-range transport failures; no automatic retry for HTTP 429/5xx or non-range streams. No production SHA/checksum validation. Authenticated custom headers/cookies, FTP, SFTP, platform media resolvers, and torrent transport are not implemented. Recovery helper and checkpoint format are host-tested, but full Android process recreation is not.
+- Platform media pages recognized by Kotlin are rejected; no platform is supported for media resolution. The 1.4 MB physical-device response remains unconfirmed at payload level because no video/response metadata was included in this audit.
+- Milestones 2 and 3: source changes remain **SOURCE INSPECTED**; Android build/device verification is pending. Queue/history and platform/media-selection UI remain future work.
+- Updated `XDM_CODEX_HANDOFF.md` with this final audit and evidence. All code/document changes remain unstaged and uncommitted.
+
+## 2026-12-22 — M1.5 continuation and connected intake
+
+### Starting state and preservation
+
+- Branch: `main`; HEAD: `7cff8b4762e3c0d288b252a5026540546ed03d1e`; `origin/main` pointed to the same commit.
+- Existing working-tree changes were preserved. No staged changes, unmerged entries, resets, checkouts, commits, or pushes were made. Existing changes include the Rust direct-transfer hardening, Kotlin service/publication work, the source-host gate, and earlier handoff/log edits.
+- The existing source adapter is a fail-closed page classifier, not a platform media resolver. It rejects page URLs for YouTube, Facebook, Instagram, and X; it does not resolve metadata, formats, or media URLs.
+
+### Connected code change
+
+- Added Android `ACTION_SEND` handling for `text/plain` and `singleTop` delivery in `AndroidManifest.xml`.
+- `MainActivity` now extracts an HTTP(S) URL from shared text, places it into the existing Add screen, and displays a prompt to probe it. The existing `SourceAdapterRegistry` and Rust probe remain the decision and validation path. Shared content is not auto-downloaded.
+- `ACTION_VIEW` data is handled if delivered to the activity, but the manifest only advertises the supported Share Sheet `ACTION_SEND` contract.
+- This Android change is source-inspected only. No Android compilation, instrumentation test, or device test was run, as requested.
+
+### Platform-resolution investigation and limits
+
+- No platform-specific resolver was added because there is no configured official API client, OAuth flow, authorized test account, or credentials in this repository. A mock response would not establish real integration.
+- YouTube’s current developer policy prohibits downloading/storing audiovisual content through an API client without YouTube’s prior written approval and also prohibits scraping YouTube applications. Official API metadata is not a media-download URL. Reference: https://developers.google.com/youtube/terms/developer-policies
+- Meta Graph API’s Video `source` field can represent a raw playable video resource, but access requires an appropriate Page/User access token and permissions; this does not grant blanket access to arbitrary Facebook videos. Reference: https://developers.facebook.com/docs/graph-api/reference/video
+- Instagram API access is scoped to authorized Instagram professional/business use cases; it is not a general resolver for arbitrary posts. Reference: https://developers.facebook.com/docs/instagram-platform/instagram-api
+- X API media lookup requires developer API access and an OAuth token with appropriate scopes; available media variants are response data only when the API grants access. Reference: https://docs.x.com/x-api/posts/lookup/introduction
+- No secrets or access tokens were added to source, preferences, or logs. No scraping, DRM bypass, permission bypass, or hardcoded temporary URLs were introduced.
+
+### Verification
+
+- `cargo test --manifest-path rust/Cargo.toml --quiet`: **33 passed, 0 failed**.
+- `cargo check --manifest-path rust/Cargo.toml --quiet`: passed.
+- `cargo fmt --manifest-path rust/Cargo.toml -- --check`: passed.
+- `cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings`: passed.
+- `git diff --check`: passed after the Share Sheet change.
+- The checks above validate the host Rust engine and working-tree whitespace only. They do not validate Kotlin compilation, JNI runtime, manifest installation, Share Sheet behavior, Android service lifecycle, or MediaStore behavior.
+
+### M1.5 status
+
+- Generic direct HTTP/HTTPS transfer: **HOST VERIFIED** in Rust controlled-server tests.
+- Android Share Sheet intake: **IMPLEMENTED; ANDROID BUILD/DEVICE UNVERIFIED**.
+- YouTube, Facebook, Instagram, and X page-to-media resolution: **BLOCKED / NOT IMPLEMENTED** pending legitimate access prerequisites and test resources. URL recognition is not platform support.
+- Format-selection UI, resolver metadata, adaptive stream assembly, OAuth/account configuration, and resolver-to-transfer orchestration: **NOT IMPLEMENTED**.
+- No claim of end-to-end M1.5 completion is made.
+
+### Exact external inputs needed to implement and verify platform adapters
+
+- YouTube: written approval from YouTube permitting this application to download/store audiovisual content, plus approved interface documentation and a test resource covered by that approval.
+- Facebook: a registered Meta developer app, approved API permissions, and an authorized test Page/User/video ID. Do not send access tokens in chat.
+- Instagram: registered Meta app, eligible Instagram professional account, granted permissions, and an authorized test media ID. Do not send access tokens in chat.
+- X: developer app/API entitlement, applicable OAuth scopes, and an authorized public or account-visible test post. Do not send access tokens in chat.
+
+Until those inputs exist, adding functional-looking platform adapters would either be unusable or would depend on disallowed scraping.

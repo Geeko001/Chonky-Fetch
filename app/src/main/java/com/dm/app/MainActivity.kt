@@ -47,20 +47,48 @@ private val Amber = Color(0xFFF59E0B)
 private val Red = Color(0xFFFF6B6B)
 
 data class ChunkUi(val start:Long,val end:Long,val current:Long,val checkpoints:List<Boolean>)
-data class DownloadUi(val id:String,val name:String,val url:String,val total:Long,val downloaded:Long,val speed:Double,val status:String,val error:String,val chunks:List<ChunkUi>) {
+data class DownloadUi(val id:String,val name:String,val url:String,val total:Long,val downloaded:Long,val speed:Double,val status:String,val error:String,val chunks:List<ChunkUi>,val published:Boolean,val publicationError:String) {
     val progress get()=if(total>0)(downloaded.toFloat()/total).coerceIn(0f,1f) else 0f
     val sizeText get()=if(total>0)"${bytes(downloaded)} / ${bytes(total)}" else "${bytes(downloaded)} downloaded · size unknown"
 }
-private fun parseDownloads(): List<DownloadUi> = try {
-    val arr=JSONArray(NativeEngine.list());(0 until arr.length()).map { i -> val x=arr.getJSONObject(i);val ca=x.optJSONArray("chunks")?:JSONArray();DownloadUi(x.optString("id"),x.optString("name"),x.optString("url"),x.optLong("total"),x.optLong("downloaded"),x.optDouble("speed"),x.optString("status"),x.optString("error"),(0 until ca.length()).map { k->val c=ca.getJSONObject(k);val cp=c.optJSONArray("checkpoints")?:JSONArray();ChunkUi(c.optLong("start"),c.optLong("end"),c.optLong("current"),(0 until cp.length()).map { cp.optBoolean(it) })}) }
+private fun parseDownloads(context:Context): List<DownloadUi> = try {
+    val publication=context.getSharedPreferences("published",0)
+    val arr=JSONArray(NativeEngine.list());(0 until arr.length()).map { i -> val x=arr.getJSONObject(i);val id=x.optString("id");val ca=x.optJSONArray("chunks")?:JSONArray();DownloadUi(id,x.optString("name"),x.optString("url"),x.optLong("total"),x.optLong("downloaded"),x.optDouble("speed"),x.optString("status"),x.optString("error"),(0 until ca.length()).map { k->val c=ca.getJSONObject(k);val cp=c.optJSONArray("checkpoints")?:JSONArray();ChunkUi(c.optLong("start"),c.optLong("end"),c.optLong("current"),(0 until cp.length()).map { cp.optBoolean(it) })},publication.getBoolean("done_$id",false),publication.getString("error_$id","").orEmpty()) }
 } catch (_:Exception) { emptyList() }
 private fun bytes(n:Long):String { if(n<0)return "—";val u=arrayOf("B","KB","MB","GB","TB");var v=n.toDouble();var i=0;while(v>=1024&&i<u.lastIndex){v/=1024;i++};return "%.1f %s".format(v,u[i]) }
 
 class MainActivity : ComponentActivity() {
     private val permission=registerForActivityResult(ActivityResultContracts.RequestPermission()){}
-    override fun onCreate(savedInstanceState:Bundle?) { super.onCreate(savedInstanceState); NativeEngine.init(filesDir.absolutePath); if(Build.VERSION.SDK_INT>=33)permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        lifecycleScope.launch(Dispatchers.IO) { try { val list=JSONArray(NativeEngine.list());for(i in 0 until list.length()){val d=list.getJSONObject(i);if(d.optString("status")=="interrupted"&&getSharedPreferences("prefs",0).getBoolean("resumable",true)){val intent=Intent(this@MainActivity,DownloadService::class.java).setAction("RESUME").putExtra("id",d.optString("id"));if(Build.VERSION.SDK_INT>=26)startForegroundService(intent) else startService(intent)}} } catch (_:Exception){} }
+    internal var sharedUrl by mutableStateOf("")
+        private set
+
+    override fun onCreate(savedInstanceState:Bundle?) { super.onCreate(savedInstanceState); if(Build.VERSION.SDK_INT>=33)permission.launch(Manifest.permission.POST_NOTIFICATIONS) else if(Build.VERSION.SDK_INT in 23..28)permission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        sharedUrl = extractSharedUrl(intent)
+        lifecycleScope.launch(Dispatchers.IO) { try { NativeEngine.init(filesDir.absolutePath); val list=JSONArray(NativeEngine.list());for(i in 0 until list.length()){val d=list.getJSONObject(i);if(d.optString("status")=="interrupted"&&getSharedPreferences("prefs",0).getBoolean("resumable",true)){val intent=Intent(this@MainActivity,DownloadService::class.java).setAction("RESUME").putExtra("id",d.optString("id"));if(Build.VERSION.SDK_INT>=26)startForegroundService(intent) else startService(intent)}} } catch (_:Exception){} }
         setContent { MaterialTheme(colorScheme=darkColorScheme(primary=Cyan,background=Canvas,surface=Panel,onSurface=Ink,secondary=Green,error=Red)) { AppUi(this) } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        sharedUrl = extractSharedUrl(intent)
+    }
+
+    internal fun clearSharedUrl() { sharedUrl = "" }
+
+    private fun extractSharedUrl(intent: Intent?): String {
+        if (intent == null) return ""
+        val sharedText = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
+            Intent.ACTION_VIEW -> intent.dataString.orEmpty()
+            else -> ""
+        }.trim()
+        if (sharedText.isBlank()) return ""
+        val candidate = Regex("https?://[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
+            .find(sharedText)?.value
+            ?.trimEnd('.', ',', ';', ':', ')', ']', '}')
+            ?: return ""
+        return if (SourceAdapterRegistry.resolve(candidate) is SourceDecision.InvalidUrl) "" else candidate
     }
 }
 
@@ -68,9 +96,18 @@ class MainActivity : ComponentActivity() {
     val ctx=activity
     val prefs=remember { ctx.getSharedPreferences("prefs",0) }
     var screen by remember { mutableStateOf("Downloads") };var selectedId by remember { mutableStateOf("") }
-    var items by remember { mutableStateOf(parseDownloads()) };var eventError by remember { mutableStateOf("") };var url by remember { mutableStateOf("") };var filename by remember { mutableStateOf("") };var hint by remember { mutableStateOf("") };var probeBusy by remember { mutableStateOf(false) }
+    var items by remember { mutableStateOf(parseDownloads(ctx)) };var eventError by remember { mutableStateOf("") };var url by remember { mutableStateOf("") };var filename by remember { mutableStateOf("") };var hint by remember { mutableStateOf("") };var probeBusy by remember { mutableStateOf(false) }
     var resumable by remember { mutableStateOf(prefs.getBoolean("resumable",true)) };var workers by remember { mutableIntStateOf(prefs.getInt("workers",4)) }
-    LaunchedEffect(Unit) { while(true) { items=parseDownloads();eventError=prefs.let{ctx.getSharedPreferences("events",0).getString("error","").orEmpty()};delay(1000) } }
+    LaunchedEffect(Unit) { while(true) { items=parseDownloads(ctx);eventError=prefs.let{ctx.getSharedPreferences("events",0).getString("error","").orEmpty()};delay(1000) } }
+    LaunchedEffect(activity.sharedUrl) {
+        if (activity.sharedUrl.isNotBlank()) {
+            url = activity.sharedUrl
+            filename = ""
+            hint = "Shared URL received. Probe it to inspect the direct resource before downloading."
+            screen = "Add"
+            activity.clearSharedUrl()
+        }
+    }
     val selected=items.firstOrNull{it.id==selectedId}
     fun service(action:String,id:String="",u:String="",n:String="") { val i=Intent(ctx,DownloadService::class.java).setAction(action).putExtra("id",id).putExtra("url",u).putExtra("name",n); if(Build.VERSION.SDK_INT>=26)ctx.startForegroundService(i) else ctx.startService(i) }
     Scaffold(containerColor=Canvas,bottomBar={ if(screen!="Details") NavigationBar(containerColor=Panel) { listOf("Downloads","Add","Settings").forEach { label->NavigationBarItem(selected=screen==label,onClick={screen=label},icon={Icon(when(label){"Downloads"->Icons.Default.Download;"Add"->Icons.Default.Add;else->Icons.Default.Settings},null)},label={Text(label)}) } } }) { pad ->
@@ -86,20 +123,34 @@ class MainActivity : ComponentActivity() {
                     Header("ADD DOWNLOAD","New transfer",onBack={screen="Downloads"});Text("SOURCE URL",style=labelStyle(),color=Muted);Spacer(Modifier.height(8.dp))
                     OutlinedTextField(value=url,onValueChange={url=it;hint=""},modifier=Modifier.fillMaxWidth(),placeholder={Text("https://example.com/file.zip",color=Muted)},singleLine=true,trailingIcon={Row{IconButton(onClick={val clip=ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager;url=clip.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()}){Icon(Icons.Default.ContentPaste,"Paste")};IconButton(onClick={url=""}){Icon(Icons.Default.Close,"Clear")}}})
                     Spacer(Modifier.height(12.dp));OutlinedTextField(value=filename,onValueChange={filename=it},modifier=Modifier.fillMaxWidth(),label={Text("Custom file name (optional)")},singleLine=true)
-                    Spacer(Modifier.height(14.dp));OutlinedButton(onClick={activity.lifecycleScope.launch { if(!url.startsWith("https://")&&!url.startsWith("http://")){hint="Enter a valid HTTP or HTTPS URL"}else{probeBusy=true;hint=withContext(Dispatchers.IO){try{val p=JSONObject(NativeEngine.probe(url));if(p.optBoolean("ok")){"Probe ready · ${bytes(p.optLong("size"))} · ${if(p.optBoolean("ranges"))"byte ranges supported" else "single stream"}"}else p.optString("error")}catch(e:Exception){e.message?:"Probe failed"}};probeBusy=false} }},modifier=Modifier.fillMaxWidth().height(48.dp)){Text(if(probeBusy)"Checking endpoint…" else "Probe URL")}
+                    Spacer(Modifier.height(14.dp));OutlinedButton(onClick={activity.lifecycleScope.launch {
+                        when (val source=SourceAdapterRegistry.resolve(url)) {
+                            is SourceDecision.DirectHttp -> {
+                                probeBusy=true
+                                hint=withContext(Dispatchers.IO){try{val p=JSONObject(NativeEngine.probe(source.url));if(p.optBoolean("ok")){"Probe ready · ${bytes(p.optLong("size"))} · ${p.optString("content_type","type unknown")} · ${if(p.optBoolean("ranges"))"byte ranges supported" else "single stream"}"}else p.optString("error")}catch(e:Exception){e.message?:"Probe failed"}}
+                                probeBusy=false
+                            }
+                            is SourceDecision.UnsupportedPage -> hint=source.message
+                            is SourceDecision.InvalidUrl -> hint=source.message
+                        }
+                    }},modifier=Modifier.fillMaxWidth().height(48.dp)){Text(if(probeBusy)"Checking endpoint…" else "Probe URL")}
                     if(hint.isNotBlank()){Spacer(Modifier.height(12.dp));Text(hint,color=if(hint.contains("valid")||hint.contains("refused")||hint.contains("404"))Red else Green,fontSize=13.sp)}
-                    Spacer(Modifier.weight(1f));Button(onClick={if(url.startsWith("https://")||url.startsWith("http://")){service("ADD",u=url,n=filename);screen="Downloads"}else hint="Enter a valid HTTP or HTTPS URL"},modifier=Modifier.fillMaxWidth().height(54.dp),shape=RoundedCornerShape(10.dp)){Icon(Icons.Default.Download,null);Spacer(Modifier.width(8.dp));Text("Start Download",fontWeight=FontWeight.SemiBold)};Spacer(Modifier.height(20.dp))
+                    Spacer(Modifier.weight(1f));Button(onClick={when(val source=SourceAdapterRegistry.resolve(url)){is SourceDecision.DirectHttp->{service("ADD",u=source.url,n=filename);screen="Downloads"};is SourceDecision.UnsupportedPage->hint=source.message;is SourceDecision.InvalidUrl->hint=source.message}},modifier=Modifier.fillMaxWidth().height(54.dp),shape=RoundedCornerShape(10.dp)){Icon(Icons.Default.Download,null);Spacer(Modifier.width(8.dp));Text("Start Download",fontWeight=FontWeight.SemiBold)};Spacer(Modifier.height(20.dp))
                 }
                 "Settings" -> {
                     Header("PREFERENCES","Settings",onBack={screen="Downloads"});SettingCard { Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Resumable Downloads",fontWeight=FontWeight.SemiBold);Text(if(resumable)"Resume from saved 25% chunk checkpoints" else "Retry starts every chunk at byte 0",color=Muted,fontSize=12.sp)};Switch(resumable,{resumable=it;prefs.edit().putBoolean("resumable",it).apply()})} }
                     Spacer(Modifier.height(14.dp));SettingCard{Text("Max Parallel Workers",fontWeight=FontWeight.SemiBold);Text("Active HTTP range workers · 1–8",color=Muted,fontSize=12.sp);Row(Modifier.fillMaxWidth().padding(top=14.dp),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){IconButton(onClick={workers=(workers-1).coerceAtLeast(1);prefs.edit().putInt("workers",workers).apply()}){Icon(Icons.Default.Remove,"Fewer workers")};Text("$workers",color=Cyan,fontSize=24.sp,fontFamily=FontFamily.Monospace);IconButton(onClick={workers=(workers+1).coerceAtMost(8);prefs.edit().putInt("workers",workers).apply()}){Icon(Icons.Default.Add,"More workers")}} }
-                    Spacer(Modifier.height(22.dp));OutlinedButton(onClick={service("CLEAR");items=parseDownloads()},modifier=Modifier.fillMaxWidth()){Text("Clear Completed & Failed Items")};Spacer(Modifier.height(10.dp));OutlinedButton(onClick={service("RESET");resumable=true;workers=4},modifier=Modifier.fillMaxWidth()){Text("Reset v0.1 Preferences")}
+                    Spacer(Modifier.height(22.dp));OutlinedButton(onClick={service("CLEAR");items=parseDownloads(ctx)},modifier=Modifier.fillMaxWidth()){Text("Clear Completed & Failed Items")};Spacer(Modifier.height(10.dp));OutlinedButton(onClick={service("RESET");resumable=true;workers=4},modifier=Modifier.fillMaxWidth()){Text("Reset v0.1 Preferences")}
                 }
                 "Details" -> {
                     Header("TRANSFER DETAILS",selected?.name?:"Download",onBack={screen="Downloads"});if(selected==null)Text("Transfer is no longer available",color=Muted) else {
-                        Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){OutlinedButton(onClick={service(if(selected.status=="downloading")"PAUSE" else "RESUME",selected.id)}){Text(if(selected.status=="downloading")"Pause" else "Resume")};OutlinedButton(onClick={service("CANCEL",selected.id)}){Text("Cancel",color=Red)}}
-                        Spacer(Modifier.height(16.dp));SettingCard{Text(statusLabel(selected),color=statusColor(selected),fontFamily=FontFamily.Monospace);Text(selected.sizeText,fontFamily=FontFamily.Monospace,fontSize=20.sp);Text("${if(selected.total>0)"${(selected.progress*100).toInt()}%  ·  " else ""}${bytes(selected.speed.toLong())}/s",color=Muted);if(selected.error.isNotBlank())Text(selected.error,color=Red)}
-                        Spacer(Modifier.height(18.dp));Text("CHUNK BREAKDOWN",style=labelStyle(),color=Cyan);Spacer(Modifier.height(8.dp));LazyColumn(verticalArrangement=Arrangement.spacedBy(10.dp)){items(selected.chunks.size){i->val c=selected.chunks[i];SettingCard{Text("CHUNK ${i+1}  ·  ${bytes(c.start)} — ${bytes(c.end)}",fontFamily=FontFamily.Monospace,fontSize=12.sp);Spacer(Modifier.height(10.dp));Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("25%","50%","75%","100%").forEachIndexed{j,label->val done=c.checkpoints.getOrElse(j){false};Text("${if(done)"✓ " else "○ "}$label",fontSize=11.sp,color=if(done)Green else Muted)}};Text("Current byte: ${c.current}",color=Muted,fontSize=11.sp)} }}
+                        if(selected.status!="completed")Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                            if(selected.status!="cancelled")OutlinedButton(onClick={service(if(selected.status=="downloading")"PAUSE" else "RESUME",selected.id)}){Text(when(selected.status){"downloading"->"Pause";"failed"->"Retry";else->"Resume"})}
+                            if(selected.status!="cancelled")OutlinedButton(onClick={service("CANCEL",selected.id)}){Text("Cancel",color=Red)}
+                        }
+                        if(selected.status=="completed"&&selected.publicationError.isNotBlank())OutlinedButton(onClick={service("RESUME",selected.id)}){Text("Retry publication")}
+                        Spacer(Modifier.height(16.dp));SettingCard{Text(statusLabel(selected),color=statusColor(selected),fontFamily=FontFamily.Monospace);Text(selected.sizeText,fontFamily=FontFamily.Monospace,fontSize=20.sp);if(selected.status=="downloading"&&selected.total<=0)LinearProgressIndicator(modifier=Modifier.fillMaxWidth());Text("${if(selected.total>0)"${(selected.progress*100).toInt()}%  ·  " else ""}${bytes(selected.speed.toLong())}/s",color=Muted);if(selected.error.isNotBlank())Text(selected.error,color=Red);if(selected.publicationError.isNotBlank())Text("Publication: ${selected.publicationError}",color=Red)}
+                        if(selected.total>0){Spacer(Modifier.height(18.dp));Text("CHUNK BREAKDOWN",style=labelStyle(),color=Cyan);Spacer(Modifier.height(8.dp));LazyColumn(verticalArrangement=Arrangement.spacedBy(10.dp)){items(selected.chunks.size){i->val c=selected.chunks[i];SettingCard{Text("CHUNK ${i+1}  ·  ${bytes(c.start)} — ${bytes(c.end)}",fontFamily=FontFamily.Monospace,fontSize=12.sp);Spacer(Modifier.height(10.dp));Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("25%","50%","75%","100%").forEachIndexed{j,label->val done=c.checkpoints.getOrElse(j){false};Text("${if(done)"✓ " else "○ "}$label",fontSize=11.sp,color=if(done)Green else Muted)}};Text("Current byte: ${c.current}",color=Muted,fontSize=11.sp)} }}}else Text("${bytes(selected.downloaded)} received so far; total size unknown",color=Muted)
                     }
                 }
             }
@@ -110,12 +161,12 @@ class MainActivity : ComponentActivity() {
 @Composable private fun Header(eyebrow:String,title:String,onBack:()->Unit){Row(Modifier.fillMaxWidth().padding(top=20.dp,bottom=22.dp),verticalAlignment=Alignment.CenterVertically){IconButton(onClick=onBack){Icon(Icons.Default.ArrowBack,"Back",tint=Muted)};Column{Text(eyebrow,color=Cyan,fontFamily=FontFamily.Monospace,fontSize=10.sp);Text(title,color=Ink,fontSize=23.sp,fontWeight=FontWeight.SemiBold)}}}
 @Composable private fun labelStyle()=MaterialTheme.typography.labelMedium.copy(fontFamily=FontFamily.Monospace,letterSpacing=1.sp)
 @Composable private fun SettingCard(content:@Composable ColumnScope.()->Unit){Column(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).border(1.dp,PanelHigh,RoundedCornerShape(14.dp)).padding(16.dp),content=content)}
-private fun statusLabel(d:DownloadUi)=if(d.error.contains("404"))"404 / EXPIRED" else d.status.uppercase()
-private fun statusColor(d:DownloadUi)=when(d.status){"completed"->Green;"failed"->Red;"downloading"->Cyan;else->Amber}
+private fun statusLabel(d:DownloadUi)=when{d.status=="completed"&&!d.published&&d.publicationError.isNotBlank()->"PUBLICATION FAILED";d.status=="completed"&&!d.published->"PUBLISHING";d.error.contains("404")->"404 / EXPIRED";else->d.status.uppercase()}
+private fun statusColor(d:DownloadUi)=when{d.status=="completed"&&!d.published&&d.publicationError.isNotBlank()->Red;d.status=="completed"&&!d.published->Amber;d.status=="completed"->Green;d.status=="failed"->Red;d.status=="downloading"->Cyan;else->Amber}
 @Composable private fun DownloadCard(d:DownloadUi,onOpen:()->Unit,onAction:(String)->Unit){SettingCard{
     Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f).clickable(onClick=onOpen)){Text(d.name,color=Ink,fontWeight=FontWeight.SemiBold,maxLines=1);Text(statusLabel(d),color=if(d.error.contains("404"))Red else statusColor(d),fontSize=10.sp,fontFamily=FontFamily.Monospace)};IconButton(onClick=onOpen){Icon(Icons.Default.ChevronRight,"Details",tint=Muted)}}
-    Spacer(Modifier.height(11.dp));if(d.chunks.isNotEmpty())Row(Modifier.fillMaxWidth().height(8.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){d.chunks.forEach{c->val span=(c.end-c.start+1).coerceAtLeast(1);val p=((c.current-c.start).toFloat()/span).coerceIn(0f,1f);val color=when{p>=1f->Green;p>0f->Cyan;else->PanelHigh};Box(Modifier.weight(1f).fillMaxHeight().background(color,RoundedCornerShape(3.dp)))}}
+    Spacer(Modifier.height(11.dp));if(d.total>0&&d.chunks.isNotEmpty())Row(Modifier.fillMaxWidth().height(8.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){d.chunks.forEach{c->val span=(c.end-c.start+1).coerceAtLeast(1);val p=((c.current-c.start).toFloat()/span).coerceIn(0f,1f);val color=when{p>=1f->Green;p>0f->Cyan;else->PanelHigh};Box(Modifier.weight(1f).fillMaxHeight().background(color,RoundedCornerShape(3.dp)))}}else if(d.status=="downloading")LinearProgressIndicator(modifier=Modifier.fillMaxWidth())
     Spacer(Modifier.height(9.dp));Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text("${if(d.total>0)"${(d.progress*100).toInt()}% · " else ""}${d.sizeText}",fontFamily=FontFamily.Monospace,fontSize=11.sp,color=Muted);Text(if(d.status=="downloading")"${bytes(d.speed.toLong())}/s" else "",fontFamily=FontFamily.Monospace,fontSize=11.sp,color=Cyan)}
     if(d.error.isNotBlank())Text(d.error,color=Red,fontSize=12.sp,modifier=Modifier.padding(top=6.dp))
-    Row(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically){Text("${d.chunks.size} chunks",fontFamily=FontFamily.Monospace,fontSize=10.sp,color=Muted);TextButton(onClick={onAction(if(d.status=="downloading")"PAUSE" else "RESUME")}){Text(if(d.status=="downloading")"Pause" else if(d.status=="failed")"Retry" else "Resume")};TextButton(onClick={onAction("CANCEL")}){Text("Cancel",color=Red)};Spacer(Modifier.weight(1f));TextButton(onClick=onOpen){Text("Details")}}
+    if(d.status!="completed"&&d.status!="cancelled")Row(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically){Text(if(d.total>0)"${d.chunks.size} chunks" else "stream",fontFamily=FontFamily.Monospace,fontSize=10.sp,color=Muted);TextButton(onClick={onAction(if(d.status=="downloading")"PAUSE" else "RESUME")}){Text(if(d.status=="downloading")"Pause" else if(d.status=="failed")"Retry" else "Resume")};TextButton(onClick={onAction("CANCEL")}){Text("Cancel",color=Red)};Spacer(Modifier.weight(1f));TextButton(onClick=onOpen){Text("Details")}} else Row(horizontalArrangement=Arrangement.End){if(d.status=="completed"&&!d.published&&d.publicationError.isNotBlank())TextButton(onClick={onAction("RESUME")}){Text("Retry publication")};TextButton(onClick=onOpen){Text("Details")}}
 } }

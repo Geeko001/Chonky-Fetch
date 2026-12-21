@@ -4,8 +4,8 @@ use jni::{
 };
 use reqwest::{
     header::{
-        ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH, IF_UNMODIFIED_SINCE,
-        LAST_MODIFIED, RANGE,
+        ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+        IF_MATCH, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE,
     },
     Client,
 };
@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc, Condvar, Mutex, OnceLock,
@@ -72,7 +72,9 @@ const STOP_CANCEL: u8 = 2;
 const STOP_SHUTDOWN: u8 = 3;
 const STOP_FAILURE: u8 = 4;
 const STOP_RANGE_REJECTED: u8 = 5;
+const MAX_RANGE_RETRIES: usize = 2;
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
+static INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static JOBS: OnceLock<Mutex<HashMap<String, Arc<Live>>>> = OnceLock::new();
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 fn jobs() -> &'static Mutex<HashMap<String, Arc<Live>>> {
@@ -168,6 +170,9 @@ struct ProbeInfo {
     total: u64,
     accepts_ranges: bool,
     validators: Validators,
+    content_type: Option<String>,
+    filename: Option<String>,
+    final_url: String,
 }
 fn header_len(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
@@ -191,11 +196,140 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let total = total.parse::<u64>().ok()?;
     (start <= end && end < total).then_some((start, end, total))
 }
+fn disposition_filename(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = headers.get(CONTENT_DISPOSITION)?.to_str().ok()?;
+    let mut fallback = None;
+    for parameter in value.split(';').skip(1) {
+        let Some((key, raw_value)) = parameter.trim().split_once('=') else {
+            continue;
+        };
+        let raw_value = raw_value.trim().trim_matches('"');
+        if key.trim().eq_ignore_ascii_case("filename*") {
+            if let Some((_, encoded)) = raw_value.split_once('\'') {
+                if let Some((_, encoded)) = encoded.split_once('\'') {
+                    if let Some(decoded) = percent_decode_utf8(encoded) {
+                        return Some(decoded);
+                    }
+                }
+            }
+        } else if key.trim().eq_ignore_ascii_case("filename") {
+            fallback = Some(raw_value.replace("\\\"", "\""));
+        }
+    }
+    fallback
+}
+fn percent_decode_utf8(value: &str) -> Option<String> {
+    let input = value.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            let high = *input.get(index + 1)?;
+            let low = *input.get(index + 2)?;
+            let digit = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            output.push((digit(high)? << 4) | digit(low)?);
+            index += 3;
+        } else {
+            output.push(input[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(output).ok()
+}
+fn is_explicit_html_download(url: &reqwest::Url, headers: &reqwest::header::HeaderMap) -> bool {
+    let attachment = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+        });
+    let path = url.path().to_ascii_lowercase();
+    attachment || path.ends_with(".html") || path.ends_with(".htm")
+}
+fn is_html_content_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    media_type.eq_ignore_ascii_case("text/html")
+        || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+}
+fn reject_webpage(
+    url: &reqwest::Url,
+    headers: &reqwest::header::HeaderMap,
+    content_type_hint: Option<&str>,
+) -> Result<(), String> {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .or(content_type_hint)
+        .unwrap_or_default();
+    if is_html_content_type(content_type) && !is_explicit_html_download(url, headers) {
+        return Err("The URL returned an HTML webpage, not a direct downloadable resource. Use a direct file URL or a supported source resolver.".into());
+    }
+    Ok(())
+}
+fn reject_unsupported_manifest(
+    headers: &reqwest::header::HeaderMap,
+    content_type_hint: Option<&str>,
+) -> Result<(), String> {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .or(content_type_hint)
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_manifest = content_type.contains("mpegurl") || content_type == "application/dash+xml";
+    let explicitly_downloaded = disposition_filename(headers).is_some();
+    if is_manifest && !explicitly_downloaded {
+        return Err("This URL is a streaming manifest (HLS/DASH), not a single media file. xDM does not currently resolve its media segments.".into());
+    }
+    Ok(())
+}
+fn body_looks_like_html(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let prefix = String::from_utf8_lossy(bytes)
+        .trim_start()
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ["<!doctype html", "<html", "<head", "<body", "<frameset"]
+        .iter()
+        .any(|marker| prefix.starts_with(marker))
+}
+fn should_sniff_html(headers: &reqwest::header::HeaderMap) -> bool {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    content_type.is_empty()
+        || content_type.eq_ignore_ascii_case("application/octet-stream")
+        || content_type.eq_ignore_ascii_case("binary/octet-stream")
+}
 fn error_for_status(status: reqwest::StatusCode) -> String {
-    if status.as_u16() == 412 {
-        "__resource_changed__".into()
-    } else {
-        format!("HTTP {} / endpoint refused or expired", status.as_u16())
+    match status.as_u16() {
+        401 => "Authentication required (HTTP 401). Provide access through a supported authorized source.".into(),
+        403 => "Access forbidden (HTTP 403). This resource does not permit the current request.".into(),
+        404 | 410 => format!("Resource not found or expired (HTTP {}).", status.as_u16()),
+        408 | 504 => "The server timed out while handling the request.".into(),
+        429 => "The server rate-limited this request (HTTP 429). Try again later.".into(),
+        500..=599 => format!("The download server is unavailable (HTTP {}).", status.as_u16()),
+        412 => "__resource_changed__".into(),
+        code => format!("The server rejected the request (HTTP {code})."),
     }
 }
 fn build_client(timeout: Duration) -> Result<Client, String> {
@@ -207,39 +341,76 @@ fn build_client(timeout: Duration) -> Result<Client, String> {
         .map_err(|e| e.to_string())
 }
 async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
-    let head = client.head(url).send().await;
-    let (head_total, mut validators, _head_ranges) = match head {
+    let parsed_url = reqwest::Url::parse(url.trim())
+        .map_err(|_| "Invalid URL. Enter a complete HTTP or HTTPS address.".to_owned())?;
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+        return Err("Unsupported URL protocol. xDM currently supports HTTP and HTTPS.".into());
+    }
+    let request_url = parsed_url.to_string();
+    let head = client.head(&request_url).send().await;
+    let (head_total, mut validators, mut content_type, mut filename, _head_ranges) = match head {
         Ok(response) if response.status().is_success() => (
             header_len(response.headers()).unwrap_or(0),
             Validators::from_headers(response.headers()),
+            response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            disposition_filename(response.headers()),
             response
                 .headers()
                 .get(ACCEPT_RANGES)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.split(',').any(|x| x.trim().eq_ignore_ascii_case("bytes"))),
         ),
-        _ => (0, Validators::default(), false),
+        _ => (0, Validators::default(), None, None, false),
     };
 
-    // A HEAD response or Accept-Ranges header is only a hint. Verify an actual
-    // one-byte request before creating ranged chunks.
-    let response = client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
+    // A HEAD response or Accept-Ranges header is only a hint. Read a small
+    // prefix while probing so an HTML watch page is not mistaken for a file.
+    let mut response = client
+        .get(&request_url)
+        .header(RANGE, "bytes=0-1023")
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(map_request_error)?;
+    let final_url = response.url().to_string();
     if response.status().as_u16() == 416 && head_total == 0 {
         return Ok(ProbeInfo {
             total: 0,
             accepts_ranges: false,
             validators,
+            content_type,
+            filename,
+            final_url,
         });
     }
     if !response.status().is_success() {
         return Err(error_for_status(response.status()));
     }
     let response_validators = Validators::from_headers(response.headers());
+    if let Some(value) = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    {
+        content_type = Some(value.to_owned());
+    }
+    if let Some(value) = disposition_filename(response.headers()) {
+        filename = Some(value);
+    }
+    reject_webpage(response.url(), response.headers(), content_type.as_deref())?;
+    reject_unsupported_manifest(response.headers(), content_type.as_deref())?;
+    if !is_explicit_html_download(response.url(), response.headers())
+        && should_sniff_html(response.headers())
+    {
+        if let Some(prefix) = response.chunk().await.map_err(map_request_error)? {
+            if body_looks_like_html(&prefix) {
+                return Err("The URL returned an HTML webpage, not a direct downloadable resource. Use a direct file URL or a supported source resolver.".into());
+            }
+        }
+    }
     if response_validators.etag.is_some() || response_validators.last_modified.is_some() {
         validators = response_validators.clone();
     }
@@ -249,19 +420,38 @@ async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range);
-        if let Some((0, 0, total)) = range {
+        if let Some((0, end, total)) = range.filter(|(start, _, _)| *start == 0) {
+            let expected_end = 1023.min(total.saturating_sub(1));
+            let expected_length = expected_end.saturating_add(1);
+            if end != expected_end
+                || header_len(response.headers()).is_some_and(|length| length != expected_length)
+            {
+                return Ok(ProbeInfo {
+                    total: head_total,
+                    accepts_ranges: false,
+                    validators,
+                    content_type,
+                    filename,
+                    final_url,
+                });
+            }
             return Ok(ProbeInfo {
                 total,
                 accepts_ranges: true,
                 validators,
+                content_type,
+                filename,
+                final_url,
             });
         }
-        // A malformed partial response is not safe to use for chunking. If
-        // HEAD had a length, retain it and use a sequential request instead.
+        // A malformed partial response is not safe to use for chunking.
         return Ok(ProbeInfo {
             total: head_total,
             accepts_ranges: false,
             validators,
+            content_type,
+            filename,
+            final_url,
         });
     }
     if response.status().as_u16() != 200 {
@@ -275,6 +465,9 @@ async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
         total,
         accepts_ranges: false,
         validators,
+        content_type,
+        filename,
+        final_url,
     })
 }
 async fn probe(url: &str) -> Result<ProbeInfo, String> {
@@ -313,7 +506,7 @@ fn make_chunks(total: u64, count: usize) -> Vec<Chunk> {
         })
         .collect()
 }
-fn validate_saved_transfer(data: &mut Transfer, directory: &PathBuf) -> Result<(), String> {
+fn validate_saved_transfer(data: &mut Transfer, directory: &Path) -> Result<(), String> {
     if data.id.is_empty() || data.chunks.is_empty() {
         return Err("saved transfer has no id or chunks".into());
     }
@@ -357,6 +550,9 @@ fn validate_saved_transfer(data: &mut Transfer, directory: &PathBuf) -> Result<(
         .iter()
         .map(|chunk| chunk.current.saturating_sub(chunk.start))
         .sum();
+    if data.total == 0 {
+        data.chunks[0].end = data.chunks[0].current.saturating_sub(1);
+    }
     if data.total > 0 && data.downloaded > data.total {
         return Err("saved byte count exceeds the expected file size".into());
     }
@@ -371,8 +567,10 @@ fn validate_saved_transfer(data: &mut Transfer, directory: &PathBuf) -> Result<(
         data.status = "interrupted".into();
     }
     if data.status == "completed" {
-        let expected_file_len = data.total;
-        if file_len != expected_file_len || (data.total == 0 && !data.stream_eof) {
+        let invalid_known_size = data.total > 0 && file_len != data.total;
+        let invalid_unknown_size =
+            data.total == 0 && (!data.stream_eof || file_len != data.downloaded);
+        if invalid_known_size || invalid_unknown_size {
             reset_saved_progress(
                 data,
                 directory,
@@ -388,7 +586,7 @@ fn validate_saved_transfer(data: &mut Transfer, directory: &PathBuf) -> Result<(
     }
     Ok(())
 }
-fn reset_saved_progress(data: &mut Transfer, directory: &PathBuf, message: &str) {
+fn reset_saved_progress(data: &mut Transfer, directory: &Path, message: &str) {
     let _ = File::create(directory.join("payload.part"));
     data.chunks = make_chunks(data.total, 1);
     data.downloaded = 0;
@@ -397,7 +595,7 @@ fn reset_saved_progress(data: &mut Transfer, directory: &PathBuf, message: &str)
     data.status = "interrupted".into();
     data.error = message.into();
 }
-fn corrupt_state_placeholder(id: String, directory: &PathBuf) -> Transfer {
+fn corrupt_state_placeholder(id: String, directory: &Path) -> Transfer {
     let _ = File::create(directory.join("payload.part"));
     Transfer {
         id,
@@ -424,6 +622,10 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_init<'a>(
     _: JClass<'a>,
     path: JString<'a>,
 ) -> jni::sys::jstring {
+    let _init_guard = match INIT_LOCK.get_or_init(|| Mutex::new(())).lock() {
+        Ok(guard) => guard,
+        Err(_) => return out(&mut e, "native initialization lock poisoned".into()),
+    };
     if ROOT.get().is_some() {
         return out(&mut e, "ok".into());
     }
@@ -494,9 +696,9 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_probe<'a>(
     out(
         &mut e,
         match runtime().block_on(probe(&u)) {
-            Ok(info) => {
-                json(serde_json::json!({"ok":true,"size":info.total,"ranges":info.accepts_ranges}))
-            }
+            Ok(info) => json(
+                serde_json::json!({"ok":true,"size":info.total,"ranges":info.accepts_ranges,"content_type":info.content_type,"filename":info.filename,"final_url":info.final_url}),
+            ),
             Err(x) => json(serde_json::json!({"ok":false,"error":x})),
         },
     )
@@ -518,7 +720,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_create<'a>(
         let count = if total == 0 || !info.accepts_ranges || !info.validators.can_pin() {
             1
         } else {
-            ((total / 8_388_608).max(1).min(8) as usize).min((workers.max(1) as usize) * 2)
+            ((total / 8_388_608).clamp(1, 8) as usize).min((workers.max(1) as usize) * 2)
         };
         let chunks = make_chunks(total, if info.accepts_ranges { count } else { 1 });
         let t = Transfer {
@@ -728,7 +930,7 @@ async fn reconcile_remote(
         data.accepts_ranges = info.accepts_ranges;
         write_validators(&mut data, &info.validators);
         let count = if info.accepts_ranges && info.total > 0 && info.validators.can_pin() {
-            ((info.total / 8_388_608).max(1).min(8) as usize).min(workers * 2)
+            ((info.total / 8_388_608).clamp(1, 8) as usize).min(workers * 2)
         } else {
             1
         };
@@ -1078,17 +1280,38 @@ fn worker_loop(
             continue;
         }
         let range = ranges && total > 0 && chunk.end >= chunk.start;
-        let result = runtime().block_on(download_chunk(
-            &job,
-            &client,
-            &url,
-            ix,
-            chunk,
-            range,
-            total,
-            &validators,
-            cancellation.clone(),
-        ));
+        let mut chunk = chunk;
+        let mut retries = 0;
+        let result = loop {
+            let result = runtime().block_on(download_chunk(
+                &job,
+                &client,
+                &url,
+                ix,
+                chunk.clone(),
+                range,
+                total,
+                &validators,
+                cancellation.clone(),
+            ));
+            let retryable = result.as_ref().is_err_and(|error| {
+                range
+                    && validators.can_pin()
+                    && job.stop_reason.load(Ordering::SeqCst) == STOP_NONE
+                    && (error.starts_with("timeout:")
+                        || error.starts_with("connect:")
+                        || error.starts_with("network:"))
+            });
+            if !retryable || retries >= MAX_RANGE_RETRIES {
+                break result;
+            }
+            retries += 1;
+            thread::sleep(Duration::from_millis(100 * retries as u64));
+            chunk = match job.data.lock() {
+                Ok(data) if ix < data.chunks.len() => data.chunks[ix].clone(),
+                _ => break Err("Transfer state became unavailable during retry".into()),
+            };
+        };
         if let Err(error) = result {
             if error == "__stopped__" {
                 return;
@@ -1148,14 +1371,24 @@ fn response_changed(response: &reqwest::Response, expected: &Validators) -> bool
 
 fn describe_network_error(error: &str) -> String {
     if error.starts_with("timeout:") {
-        format!("Network timeout: {}", error.trim_start_matches("timeout:"))
+        "Connection timed out. Check the network and try again.".into()
+    } else if error.starts_with("dns:") {
+        "DNS lookup failed. Check the URL and network connection.".into()
+    } else if error.starts_with("tls:") {
+        "TLS/certificate negotiation failed for this HTTPS resource.".into()
+    } else if error.starts_with("connect:") {
+        "Could not connect to the download server.".into()
     } else if error.starts_with("network:") {
-        format!("Network failure: {}", error.trim_start_matches("network:"))
+        "The network connection failed while transferring data.".into()
+    } else if error == "__resource_changed__" {
+        "The remote resource changed during transfer. Resume was stopped to avoid mixing versions."
+            .into()
     } else {
         error.to_owned()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_chunk(
     job: &Arc<Live>,
     client: &Client,
@@ -1187,6 +1420,20 @@ async fn download_chunk(
     }
     if !response.status().is_success() {
         return Err(error_for_status(response.status()));
+    }
+    reject_webpage(response.url(), response.headers(), None)?;
+    reject_unsupported_manifest(response.headers(), None)?;
+    let mut initial_body_chunk = None;
+    if !is_explicit_html_download(response.url(), response.headers())
+        && should_sniff_html(response.headers())
+    {
+        initial_body_chunk = next_body_chunk(&mut response, &mut cancellation).await?;
+        if initial_body_chunk
+            .as_deref()
+            .is_some_and(body_looks_like_html)
+        {
+            return Err("The URL returned an HTML webpage, not a direct downloadable resource. Use a direct file URL or a supported source resolver.".into());
+        }
     }
     if range {
         if response.status().as_u16() != 206 {
@@ -1234,15 +1481,14 @@ async fn download_chunk(
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(path)
         .map_err(|e| format!("open partial file: {e}"))?;
     let mut since_checkpoint = 0u64;
     let mut sample_bytes = 0u64;
     let mut sample_at = Instant::now();
     let checkpoint_interval = if total > 0 {
-        (chunk.end.saturating_sub(chunk.start).saturating_add(1) / 4)
-            .max(1)
-            .min(1024 * 1024)
+        (chunk.end.saturating_sub(chunk.start).saturating_add(1) / 4).clamp(1, 1024 * 1024)
     } else {
         1024 * 1024
     };
@@ -1291,7 +1537,10 @@ async fn download_chunk(
             }
             break;
         }
-        let bytes = next_body_chunk(&mut response, &mut cancellation).await?;
+        let bytes = match initial_body_chunk.take() {
+            Some(bytes) => Some(bytes),
+            None => next_body_chunk(&mut response, &mut cancellation).await?,
+        };
         if *cancellation.borrow() || job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
             return Err("__stopped__".into());
         }
@@ -1319,6 +1568,9 @@ async fn download_chunk(
             .current
             .checked_add(count as u64)
             .ok_or("byte position overflow")?;
+        if total == 0 {
+            chunk.end = chunk.current.saturating_sub(1);
+        }
         since_checkpoint = since_checkpoint.saturating_add(count as u64);
         sample_bytes = sample_bytes.saturating_add(count as u64);
         let span = chunk.end.saturating_sub(chunk.start).saturating_add(1);
@@ -1397,9 +1649,21 @@ async fn next_body_chunk(
 
 fn map_request_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
-        format!("timeout: {error}")
+        return "timeout:".into();
+    }
+    let detail = error.to_string().to_ascii_lowercase();
+    if detail.contains("dns")
+        || detail.contains("resolve")
+        || detail.contains("no such host")
+        || detail.contains("name or service not known")
+    {
+        "dns:".into()
+    } else if detail.contains("tls") || detail.contains("ssl") || detail.contains("certificate") {
+        "tls:".into()
+    } else if error.is_connect() {
+        "connect:".into()
     } else {
-        format!("network: {error}")
+        "network:".into()
     }
 }
 #[no_mangle]
@@ -1535,6 +1799,21 @@ mod tests {
         format!("http://{address}/file")
     }
 
+    fn serve_probe_responses(head: &'static [u8], get: &'static [u8], path: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for response in [head, get] {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_request(&mut stream);
+                    let _ = stream.write_all(response);
+                    let _ = stream.flush();
+                }
+            }
+        });
+        format!("http://{address}{path}")
+    }
+
     fn read_request(stream: &mut TcpStream) -> String {
         let mut bytes = Vec::new();
         let mut byte = [0u8; 1];
@@ -1631,8 +1910,8 @@ mod tests {
             head.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").unwrap();
             let (mut probe, _) = listener.accept().unwrap();
             let request = read_request(&mut probe);
-            assert!(request.to_ascii_lowercase().contains("range: bytes=0-0"));
-            probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/12\r\nContent-Length: 1\r\nETag: \"v1\"\r\nConnection: close\r\n\r\na").unwrap();
+            assert!(request.to_ascii_lowercase().contains("range: bytes=0-1023"));
+            probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-11/12\r\nContent-Length: 12\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabcdefghijkl").unwrap();
             let (mut resumed_request, _) = listener.accept().unwrap();
             let request = read_request(&mut resumed_request);
             assert!(request.to_ascii_lowercase().contains("range: bytes=3-11"));
@@ -1654,12 +1933,38 @@ mod tests {
     fn transport_errors_keep_timeout_and_network_failure_distinct() {
         assert_eq!(
             describe_network_error("timeout:operation timed out"),
-            "Network timeout: operation timed out"
+            "Connection timed out. Check the network and try again."
         );
         assert_eq!(
             describe_network_error("network:connection reset"),
-            "Network failure: connection reset"
+            "The network connection failed while transferring data."
         );
+        assert!(describe_network_error("dns:").starts_with("DNS lookup failed"));
+        assert!(describe_network_error("tls:").starts_with("TLS/certificate"));
+    }
+
+    #[test]
+    fn http_errors_are_actionable_without_echoing_request_urls() {
+        assert!(
+            error_for_status(reqwest::StatusCode::UNAUTHORIZED).contains("Authentication required")
+        );
+        assert!(error_for_status(reqwest::StatusCode::FORBIDDEN).contains("Access forbidden"));
+        assert!(error_for_status(reqwest::StatusCode::NOT_FOUND).contains("not found or expired"));
+        assert!(error_for_status(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+            .contains("server is unavailable"));
+    }
+
+    #[test]
+    fn probe_distinguishes_invalid_urls_and_unsupported_protocols() {
+        let client = build_client(Duration::from_secs(2)).unwrap();
+        let invalid = runtime()
+            .block_on(probe_with(&client, "not a URL"))
+            .unwrap_err();
+        let unsupported = runtime()
+            .block_on(probe_with(&client, "ftp://example.test/file"))
+            .unwrap_err();
+        assert!(invalid.contains("Invalid URL"));
+        assert!(unsupported.contains("Unsupported URL protocol"));
     }
 
     #[test]
@@ -1676,17 +1981,55 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_tail_split_keeps_byte_intervals_disjoint_and_complete() {
+        let total = 128 * 1024 * 1024;
+        let job = test_live(
+            std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4())),
+            "http://localhost/file".into(),
+            total,
+            true,
+        );
+        {
+            let mut data = job.data.lock().unwrap();
+            data.workers = 4;
+        }
+        *job.active.lock().unwrap() = vec![true];
+        *job.can_split.lock().unwrap() = vec![true];
+        let work = Mutex::new(VecDeque::new());
+
+        assert_eq!(take_work(&job, &work), Some(1));
+        let data = job.data.lock().unwrap();
+        let mut chunks = data.chunks.iter().collect::<Vec<_>>();
+        chunks.sort_by_key(|chunk| chunk.start);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].start, 0);
+        assert_eq!(chunks[0].end + 1, chunks[1].start);
+        assert_eq!(chunks[1].end, total - 1);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.end - chunk.start + 1)
+                .sum::<u64>(),
+            total
+        );
+        assert_eq!(job.active.lock().unwrap().len(), 2);
+        assert_eq!(job.can_split.lock().unwrap().len(), 2);
+        drop(data);
+        let _ = fs::remove_dir_all(job.directory.as_path());
+    }
+
+    #[test]
     fn probe_falls_back_when_head_is_unsupported_and_validates_range() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
             for (status, headers, body) in [
                 ("405 Method Not Allowed", "", ""),
-                ("206 Partial Content", "Content-Range: bytes 0-0/4\r\nContent-Length: 1\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n", "a"),
+                ("206 Partial Content", "Content-Range: bytes 0-3/4\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''sample%20file.bin\r\nETag: \"v1\"\r\n", "test"),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_request(&mut stream);
-                if request.starts_with("GET ") { assert!(request.to_ascii_lowercase().contains("range: bytes=0-0")); }
+                if request.starts_with("GET ") { assert!(request.to_ascii_lowercase().contains("range: bytes=0-1023")); }
                 write!(stream, "HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n{body}").unwrap();
             }
         });
@@ -1700,6 +2043,12 @@ mod tests {
         assert_eq!(info.total, 4);
         assert!(info.accepts_ranges);
         assert_eq!(info.validators.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            info.content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(info.filename.as_deref(), Some("sample file.bin"));
+        assert_eq!(info.final_url, url);
     }
 
     #[test]
@@ -1717,7 +2066,7 @@ mod tests {
                 } else if request.starts_with("HEAD ") {
                     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").unwrap();
                 } else {
-                    stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\nETag: \"v1\"\r\nConnection: close\r\n\r\na").unwrap();
+                    stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ntest").unwrap();
                 }
             }
         });
@@ -1725,6 +2074,142 @@ mod tests {
         let info = runtime().block_on(probe(&url)).unwrap();
         assert_eq!(info.total, 4);
         assert!(info.accepts_ranges);
+    }
+
+    #[test]
+    fn probe_rejects_html_200_as_a_webpage() {
+        let url = serve_probe_responses(
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 38\r\nConnection: close\r\n\r\n<!doctype html><html><body>watch</body>",
+            "/watch?v=example",
+        );
+        let error = runtime().block_on(probe(&url)).unwrap_err();
+        assert!(error.contains("HTML webpage"));
+    }
+
+    #[test]
+    fn probe_rejects_unknown_length_html_by_inspecting_a_small_prefix() {
+        let url = serve_probe_responses(
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<html><body>page without metadata</body>",
+            "/watch",
+        );
+        let error = runtime().block_on(probe(&url)).unwrap_err();
+        assert!(error.contains("HTML webpage"));
+    }
+
+    #[test]
+    fn probe_accepts_direct_binary_200_when_range_is_ignored() {
+        let url = serve_probe_responses(
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nContent-Disposition: attachment; filename=payload.bin\r\nConnection: close\r\n\r\ntest",
+            "/download?id=4",
+        );
+        let info = runtime().block_on(probe(&url)).unwrap();
+        assert_eq!(info.total, 4);
+        assert!(!info.accepts_ranges);
+        assert_eq!(info.filename.as_deref(), Some("payload.bin"));
+    }
+
+    #[test]
+    fn probe_accepts_unknown_length_binary_stream() {
+        let url = serve_probe_responses(
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\n\0abc\r\n0\r\n\r\n",
+            "/opaque",
+        );
+        let info = runtime().block_on(probe(&url)).unwrap();
+        assert_eq!(info.total, 0);
+        assert!(!info.accepts_ranges);
+    }
+
+    #[test]
+    fn probe_preserves_an_explicit_html_file_download() {
+        let url = serve_probe_responses(
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest",
+            "/document.html",
+        );
+        let info = runtime().block_on(probe(&url)).unwrap();
+        assert_eq!(info.total, 4);
+    }
+
+    #[test]
+    fn probe_preserves_text_plain_file_even_if_text_starts_with_html() {
+        let body = b"<html>this is text content, not a webpage response</html>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        );
+        let response: &'static [u8] = Box::leak(response.into_bytes().into_boxed_slice());
+        let url = serve_probe_responses(
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+            response,
+            "/notes.txt",
+        );
+        let info = runtime().block_on(probe(&url)).unwrap();
+        assert_eq!(info.content_type.as_deref(), Some("text/plain"));
+    }
+
+    #[test]
+    fn text_plain_download_is_written_even_when_payload_looks_like_html() {
+        let body = b"<html>still plain text</html>";
+        let url = serve(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 29\r\nConnection: close\r\n\r\n<html>still plain text</html>");
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url.clone(), 0, false);
+        job.data.lock().unwrap().status = "downloading".into();
+        run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(0, 1).remove(0),
+            false,
+            0,
+            &Validators::default(),
+        )
+        .unwrap();
+        finish_transfer(&job);
+        assert_eq!(job.data.lock().unwrap().status, "completed");
+        assert_eq!(fs::read(directory.join("payload.part")).unwrap(), body);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn probe_rejects_unsupported_hls_and_dash_manifests() {
+        for content_type in ["application/vnd.apple.mpegurl", "application/dash+xml"] {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n#EXTM3U"
+            );
+            let response: &'static [u8] = Box::leak(response.into_bytes().into_boxed_slice());
+            let url = serve_probe_responses(
+                b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+                response,
+                "/stream",
+            );
+            let error = runtime().block_on(probe(&url)).unwrap_err();
+            assert!(error.contains("streaming manifest"));
+        }
+    }
+
+    #[test]
+    fn transfer_rejects_html_even_if_resource_probe_was_bypassed() {
+        let url = serve(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n24\r\n<html>not the requested media</html>\r\n0\r\n\r\n");
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url.clone(), 0, false);
+        let error = run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(0, 1).remove(0),
+            false,
+            0,
+            &Validators::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("HTML webpage"));
+        assert!(!directory.join("payload.part").exists());
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1775,6 +2260,67 @@ mod tests {
     }
 
     #[test]
+    fn parallel_ranges_assemble_the_exact_resource_bytes() {
+        let source = (0..=255).cycle().take(16 * 1024).collect::<Vec<u8>>();
+        let expected = source.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let range = request
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_owned)
+                    })
+                    .unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                requests.push((
+                    stream,
+                    start.trim().parse::<usize>().unwrap(),
+                    end.trim().parse::<usize>().unwrap(),
+                ));
+            }
+            for (mut stream, start, end) in requests {
+                let body = &expected[start..=end];
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                    expected.len(),
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(
+            directory.clone(),
+            format!("http://{address}/file"),
+            source.len() as u64,
+            true,
+        );
+        {
+            let mut data = job.data.lock().unwrap();
+            data.workers = 2;
+            data.chunks = make_chunks(data.total, 2);
+        }
+        schedule_run(job.clone(), false);
+        wait_until(|| {
+            !job.control.lock().unwrap().running && job.data.lock().unwrap().status == "completed"
+        });
+        server.join().unwrap();
+        assert_eq!(job.data.lock().unwrap().downloaded, source.len() as u64);
+        assert_eq!(fs::read(directory.join("payload.part")).unwrap(), source);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn rejected_range_falls_back_to_a_sequential_download() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1806,6 +2352,43 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_pinned_range_retries_from_the_saved_offset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let first_request = read_request(&mut first);
+            assert!(first_request
+                .to_ascii_lowercase()
+                .contains("range: bytes=0-7"));
+            first.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/8\r\nContent-Length: 8\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabcd").unwrap();
+            drop(first);
+
+            let (mut retry, _) = listener.accept().unwrap();
+            let retry_request = read_request(&mut retry);
+            assert!(retry_request
+                .to_ascii_lowercase()
+                .contains("range: bytes=4-7"));
+            assert!(retry_request
+                .to_ascii_lowercase()
+                .contains("if-match: \"v1\""));
+            retry.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nefgh").unwrap();
+        });
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), format!("http://{address}/file"), 8, true);
+        schedule_run(job.clone(), false);
+        wait_until(|| {
+            !job.control.lock().unwrap().running && job.data.lock().unwrap().status == "completed"
+        });
+        server.join().unwrap();
+        assert_eq!(
+            fs::read(directory.join("payload.part")).unwrap(),
+            b"abcdefgh"
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn changed_remote_validator_discards_old_partial_progress() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1816,7 +2399,7 @@ mod tests {
                 if request.starts_with("HEAD ") {
                     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n").unwrap();
                 } else {
-                    stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\nETag: \"v2\"\r\nConnection: close\r\n\r\na").unwrap();
+                    stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\ntest").unwrap();
                 }
             }
         });
@@ -1933,6 +2516,70 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_file_round_trips_and_validates_saved_progress() {
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), "http://localhost/file".into(), 8, true);
+        fs::write(directory.join("payload.part"), b"abcd").unwrap();
+        {
+            let mut data = job.data.lock().unwrap();
+            data.status = "paused".into();
+            data.chunks[0].current = 4;
+            data.downloaded = 4;
+        }
+        save(&job).unwrap();
+
+        let bytes = fs::read(directory.join("state.json")).unwrap();
+        let mut recovered: Transfer = serde_json::from_slice(&bytes).unwrap();
+        validate_saved_transfer(&mut recovered, &directory).unwrap();
+
+        assert_eq!(recovered.status, "paused");
+        assert_eq!(recovered.downloaded, 4);
+        assert_eq!(recovered.chunks[0].current, 4);
+        assert_eq!(fs::read(directory.join("payload.part")).unwrap(), b"abcd");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn recovery_preserves_completed_unknown_length_stream() {
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("payload.part"), b"unknown-length payload").unwrap();
+        let mut transfer = Transfer {
+            id: "unknown-complete".into(),
+            url: "http://localhost/file".into(),
+            name: "test.bin".into(),
+            total: 0,
+            accepts_ranges: false,
+            downloaded: 22,
+            speed: 0.0,
+            status: "completed".into(),
+            error: String::new(),
+            chunks: vec![Chunk {
+                start: 0,
+                end: 0,
+                current: 22,
+                checkpoints: [false; 4],
+            }],
+            resumable: true,
+            workers: 1,
+            etag: None,
+            last_modified: None,
+            stream_eof: true,
+        };
+
+        validate_saved_transfer(&mut transfer, &directory).unwrap();
+
+        assert_eq!(transfer.status, "completed");
+        assert_eq!(transfer.downloaded, 22);
+        assert_eq!(transfer.chunks[0].end, 21);
+        assert_eq!(
+            fs::read(directory.join("payload.part")).unwrap(),
+            b"unknown-length payload"
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn unknown_length_stream_completes_only_after_eof() {
         let url = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
         let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
@@ -1951,7 +2598,37 @@ mod tests {
         let data = job.data.lock().unwrap();
         assert!(data.stream_eof);
         assert_eq!(data.downloaded, 5);
+        assert_eq!(data.chunks[0].end, 4);
+        assert_eq!(data.chunks[0].current, 5);
         assert_eq!(fs::read(directory.join("payload.part")).unwrap(), b"hello");
+        drop(data);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn empty_successful_response_completes_as_an_empty_file() {
+        let url = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url.clone(), 0, false);
+        job.data.lock().unwrap().status = "downloading".into();
+        run_chunk(
+            &job,
+            &build_client(Duration::from_secs(2)).unwrap(),
+            &url,
+            make_chunks(0, 1).remove(0),
+            false,
+            0,
+            &Validators::default(),
+        )
+        .unwrap();
+        finish_transfer(&job);
+        let data = job.data.lock().unwrap();
+        assert_eq!(data.status, "completed");
+        assert!(data.stream_eof);
+        assert_eq!(
+            fs::metadata(directory.join("payload.part")).unwrap().len(),
+            0
+        );
         drop(data);
         let _ = fs::remove_dir_all(directory);
     }
