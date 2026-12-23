@@ -3,6 +3,7 @@ package com.dm.app
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -96,7 +97,7 @@ class MainActivity : ComponentActivity() {
     val ctx=activity
     val prefs=remember { ctx.getSharedPreferences("prefs",0) }
     var screen by remember { mutableStateOf("Downloads") };var selectedId by remember { mutableStateOf("") }
-    var items by remember { mutableStateOf(parseDownloads(ctx)) };var eventError by remember { mutableStateOf("") };var url by remember { mutableStateOf("") };var filename by remember { mutableStateOf("") };var hint by remember { mutableStateOf("") };var probeBusy by remember { mutableStateOf(false) }
+    var items by remember { mutableStateOf(parseDownloads(ctx)) };var eventError by remember { mutableStateOf("") };var url by remember { mutableStateOf("") };var filename by remember { mutableStateOf("") };var hint by remember { mutableStateOf("") };var nameNote by remember { mutableStateOf("") };var probedMime by remember { mutableStateOf("") };var probedServerName by remember { mutableStateOf("") };var probeBusy by remember { mutableStateOf(false) }
     var resumable by remember { mutableStateOf(prefs.getBoolean("resumable",true)) };var workers by remember { mutableIntStateOf(prefs.getInt("workers",4)) }
     LaunchedEffect(Unit) { while(true) { items=parseDownloads(ctx);eventError=prefs.let{ctx.getSharedPreferences("events",0).getString("error","").orEmpty()};delay(1000) } }
     LaunchedEffect(activity.sharedUrl) {
@@ -121,13 +122,14 @@ class MainActivity : ComponentActivity() {
                 }
                 "Add" -> {
                     Header("ADD DOWNLOAD","New transfer",onBack={screen="Downloads"});Text("SOURCE URL",style=labelStyle(),color=Muted);Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(value=url,onValueChange={url=it;hint=""},modifier=Modifier.fillMaxWidth(),placeholder={Text("https://example.com/file.zip",color=Muted)},singleLine=true,trailingIcon={Row{IconButton(onClick={val clip=ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager;url=clip.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()}){Icon(Icons.Default.ContentPaste,"Paste")};IconButton(onClick={url=""}){Icon(Icons.Default.Close,"Clear")}}})
-                    Spacer(Modifier.height(12.dp));OutlinedTextField(value=filename,onValueChange={filename=it},modifier=Modifier.fillMaxWidth(),label={Text("Custom file name (optional)")},singleLine=true)
+                    OutlinedTextField(value=url,onValueChange={url=it;hint="";probedMime="";probedServerName="";nameNote=""},modifier=Modifier.fillMaxWidth(),placeholder={Text("https://example.com/file.zip",color=Muted)},singleLine=true,trailingIcon={Row{IconButton(onClick={val clip=ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager;url=clip.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty();probedMime="";nameNote=""}){Icon(Icons.Default.ContentPaste,"Paste")};IconButton(onClick={url="";probedMime="";nameNote=""}){Icon(Icons.Default.Close,"Clear")}}})
+                    Spacer(Modifier.height(12.dp));OutlinedTextField(value=filename,onValueChange={value->if(probedMime.isBlank()){filename=value}else{val decision=chooseDownloadName(value,probedServerName,"download",probedMime);filename=decision.name;nameNote=decision.warning.orEmpty()}},modifier=Modifier.fillMaxWidth(),label={Text("File name (extension locked to detected type)")},singleLine=true)
                     Spacer(Modifier.height(14.dp));OutlinedButton(onClick={activity.lifecycleScope.launch {
                         when (val source=SourceAdapterRegistry.resolve(url)) {
                             is SourceDecision.DirectHttp -> {
                                 probeBusy=true
-                                hint=withContext(Dispatchers.IO){try{val p=JSONObject(NativeEngine.probe(source.url));if(p.optBoolean("ok")){"Probe ready · ${bytes(p.optLong("size"))} · ${p.optString("content_type","type unknown")} · ${if(p.optBoolean("ranges"))"byte ranges supported" else "single stream"}"}else p.optString("error")}catch(e:Exception){e.message?:"Probe failed"}}
+                                val probeResult=withContext(Dispatchers.IO){try{JSONObject(NativeEngine.probe(source.url))}catch(e:Exception){JSONObject().put("ok",false).put("error",e.message?:"Probe failed")}}
+                                if(probeResult.optBoolean("ok")){val mime=probeResult.optString("content_type").ifBlank{"application/octet-stream"};val serverName=probeResult.optString("filename");val finalUrl=probeResult.optString("final_url",source.url);val fallback=Uri.parse(finalUrl).lastPathSegment?.takeIf{it.isNotBlank()}?:"download";val decision=chooseDownloadName(filename,serverName,fallback,mime);probedMime=mime;probedServerName=serverName;filename=decision.name;nameNote=decision.warning.orEmpty();hint="${decision.typeLabel} · ${bytes(probeResult.optLong("size"))} · ${if(probeResult.optBoolean("ranges"))"byte ranges supported" else "single stream"}"}else{hint=probeResult.optString("error")}
                                 probeBusy=false
                             }
                             is SourceDecision.UnsupportedPage -> hint=source.message
@@ -135,7 +137,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }},modifier=Modifier.fillMaxWidth().height(48.dp)){Text(if(probeBusy)"Checking endpoint…" else "Probe URL")}
                     if(hint.isNotBlank()){Spacer(Modifier.height(12.dp));Text(hint,color=if(hint.contains("valid")||hint.contains("refused")||hint.contains("404"))Red else Green,fontSize=13.sp)}
-                    Spacer(Modifier.weight(1f));Button(onClick={when(val source=SourceAdapterRegistry.resolve(url)){is SourceDecision.DirectHttp->{service("ADD",u=source.url,n=filename);screen="Downloads"};is SourceDecision.UnsupportedPage->hint=source.message;is SourceDecision.InvalidUrl->hint=source.message}},modifier=Modifier.fillMaxWidth().height(54.dp),shape=RoundedCornerShape(10.dp)){Icon(Icons.Default.Download,null);Spacer(Modifier.width(8.dp));Text("Start Download",fontWeight=FontWeight.SemiBold)};Spacer(Modifier.height(20.dp))
+                    if(nameNote.isNotBlank()){Spacer(Modifier.height(6.dp));Text(nameNote,color=Amber,fontSize=12.sp)}
+                    Spacer(Modifier.weight(1f));Button(onClick={when(val source=SourceAdapterRegistry.resolve(url)){is SourceDecision.DirectHttp->{if(probedMime.isBlank()){hint="Probe the URL first so xDM can lock the real file type and extension."}else{service("ADD",u=source.url,n=filename);screen="Downloads"}};is SourceDecision.UnsupportedPage->hint=source.message;is SourceDecision.InvalidUrl->hint=source.message}},modifier=Modifier.fillMaxWidth().height(54.dp),shape=RoundedCornerShape(10.dp)){Icon(Icons.Default.Download,null);Spacer(Modifier.width(8.dp));Text("Start Download",fontWeight=FontWeight.SemiBold)};Spacer(Modifier.height(20.dp))
                 }
                 "Settings" -> {
                     Header("PREFERENCES","Settings",onBack={screen="Downloads"});SettingCard { Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Resumable Downloads",fontWeight=FontWeight.SemiBold);Text(if(resumable)"Resume from saved 25% chunk checkpoints" else "Retry starts every chunk at byte 0",color=Muted,fontSize=12.sp)};Switch(resumable,{resumable=it;prefs.edit().putBoolean("resumable",it).apply()})} }

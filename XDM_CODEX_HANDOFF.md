@@ -135,3 +135,14 @@ The 2026-12-22 engineering-log entry supersedes earlier roadmap statements about
 - Android/Kotlin compilation and device testing remain pending; no local Android build was run.
 
 Next implementation step once prerequisites are supplied: design and implement one official API adapter at a time, with credential-safe OAuth/configuration, a real authorized test resource, resolver metadata/format models, explicit selection UI, transfer handoff, expiry/error handling, and end-to-end tests. Keep the generic direct-download path independent.
+
+## 2026-12-24 bug-fix continuation
+
+The current checkout is `e1a9ba9`, which includes the earlier `7a0133f` work; it is not the exact report HEAD because later project documentation was merged. The 24 December device report was applied against the current source.
+
+- Resume/start race fixed in Rust by persisting `downloading` before worker spawn. Queued service work now keeps the foreground service alive, and an idle `stopSelf` no longer shuts down the native engine from `onDestroy`.
+- `Transfer.content_type` is optional and backward-compatible with old state files. Creation and remote revalidation retain the probed MIME.
+- `DownloadNaming.kt` selects a type-safe filename before transfer. Known MIME types receive standard extensions, mismatched user/server extensions are corrected, APKs are labeled explicitly, and generic unknown resources do not receive a fabricated extension.
+- The Add screen requires a successful probe before starting, displays the detected type/size/range information, shows the final filename with extension and locks the extension during edits.
+- Publication uses the stored MIME type rather than guessing from an extension whenever the stored type is specific.
+- Final host Rust result after these edits: **34 tests passed**; Cargo check, formatting, Clippy and diff checks passed. Android compilation and physical-device verification remain pending.

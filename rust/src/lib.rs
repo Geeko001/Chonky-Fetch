@@ -45,6 +45,8 @@ struct Transfer {
     resumable: bool,
     workers: usize,
     #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
     etag: Option<String>,
     #[serde(default)]
     last_modified: Option<String>,
@@ -610,6 +612,7 @@ fn corrupt_state_placeholder(id: String, directory: &Path) -> Transfer {
         chunks: make_chunks(0, 1),
         resumable: false,
         workers: 1,
+        content_type: None,
         etag: None,
         last_modified: None,
         stream_eof: false,
@@ -740,6 +743,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_create<'a>(
             chunks,
             resumable: resumable != 0,
             workers: workers.clamp(1, 8) as usize,
+            content_type: info.content_type,
             etag: info.validators.etag,
             last_modified: info.validators.last_modified,
             stream_eof: false,
@@ -827,7 +831,7 @@ fn take_work(job: &Live, queue: &Mutex<VecDeque<usize>>) -> Option<usize> {
 
 fn schedule_run(job: Arc<Live>, resume: bool) {
     let mut retry_after_stop = false;
-    let cancellation = {
+    let run_needs_revalidation = {
         let Ok(mut control) = job.control.lock() else {
             return;
         };
@@ -844,18 +848,22 @@ fn schedule_run(job: Arc<Live>, resume: bool) {
             retry_after_stop = true;
             None
         } else {
-            if resume
-                && !job
-                    .data
-                    .lock()
-                    .map(|data| {
-                        matches!(
+            let (accepted, needs_revalidation) = job
+                .data
+                .lock()
+                .map(|data| {
+                    if resume {
+                        let accepted = matches!(
                             data.status.as_str(),
                             "queued" | "paused" | "interrupted" | "failed"
-                        )
-                    })
-                    .unwrap_or(false)
-            {
+                        );
+                        (accepted, accepted && data.status != "queued")
+                    } else {
+                        (data.status == "queued", false)
+                    }
+                })
+                .unwrap_or((false, false));
+            if !accepted {
                 return;
             }
             control.running = true;
@@ -864,20 +872,46 @@ fn schedule_run(job: Arc<Live>, resume: bool) {
             if let Ok(mut active_sender) = job.cancellation.lock() {
                 *active_sender = Some(sender);
             }
-            Some(receiver)
+            Some((receiver, needs_revalidation))
         }
     };
     if retry_after_stop {
         schedule_run(job, true);
         return;
     }
-    let Some(cancellation) = cancellation else {
+    let Some((cancellation, needs_revalidation)) = run_needs_revalidation else {
         return;
     };
+    // Mark the transfer active before starting the worker. The worker may spend
+    // several seconds revalidating the resource; Android must not mistake that
+    // window for an idle service and shut the native engine down.
+    if let Err(error) = (|| -> Result<(), String> {
+        {
+            let mut data = job.data.lock().map_err(|e| e.to_string())?;
+            data.status = "downloading".into();
+            data.error.clear();
+        }
+        save(&job)
+    })() {
+        if let Ok(mut data) = job.data.lock() {
+            data.status = "failed".into();
+            data.error = format!("Could not persist transfer start: {error}");
+        }
+        job.stop_reason.store(STOP_FAILURE, Ordering::SeqCst);
+        if let Ok(mut sender) = job.cancellation.lock() {
+            *sender = None;
+        }
+        if let Ok(mut control) = job.control.lock() {
+            control.running = false;
+        }
+        job.run_done.notify_all();
+        let _ = save(&job);
+        return;
+    }
     let worker_job = job.clone();
     if let Err(error) = thread::Builder::new()
         .name("xdm-transfer".into())
-        .spawn(move || run(worker_job, cancellation))
+        .spawn(move || run(worker_job, cancellation, needs_revalidation))
     {
         if let Ok(mut data) = job.data.lock() {
             data.status = "failed".into();
@@ -925,6 +959,7 @@ async fn reconcile_remote(
     }
     let mut data = job.data.lock().map_err(|e| e.to_string())?;
     data.stream_eof = false;
+    data.content_type = info.content_type.clone();
     if reset || !has_progress {
         data.total = info.total;
         data.accepts_ranges = info.accepts_ranges;
@@ -947,7 +982,11 @@ async fn reconcile_remote(
     Ok(())
 }
 
-fn run(job: Arc<Live>, mut cancellation: tokio::sync::watch::Receiver<bool>) {
+fn run(
+    job: Arc<Live>,
+    mut cancellation: tokio::sync::watch::Receiver<bool>,
+    needs_revalidation: bool,
+) {
     let client = match build_client(Duration::from_secs(60 * 60 * 24)) {
         Ok(client) => Arc::new(client),
         Err(error) => {
@@ -956,11 +995,6 @@ fn run(job: Arc<Live>, mut cancellation: tokio::sync::watch::Receiver<bool>) {
             return;
         }
     };
-    let needs_revalidation = job
-        .data
-        .lock()
-        .map(|d| d.status != "queued")
-        .unwrap_or(true);
     if needs_revalidation {
         if let Err(error) = runtime().block_on(reconcile_remote(&job, cancellation.clone())) {
             if error != "__stopped__" {
@@ -1842,6 +1876,7 @@ mod tests {
                 chunks: make_chunks(total, 1),
                 resumable: true,
                 workers: 1,
+                content_type: Some("application/octet-stream".into()),
                 etag: Some("\"v1\"".into()),
                 last_modified: None,
                 stream_eof: false,
@@ -2499,6 +2534,7 @@ mod tests {
             }],
             resumable: true,
             workers: 99,
+            content_type: Some("application/octet-stream".into()),
             etag: Some("\"v1\"".into()),
             last_modified: None,
             stream_eof: false,
@@ -2540,6 +2576,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_without_content_type_still_deserializes() {
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), "http://localhost/file".into(), 0, false);
+        let mut value = serde_json::to_value(job.data.lock().unwrap().clone()).unwrap();
+        value.as_object_mut().unwrap().remove("content_type");
+        let recovered: Transfer = serde_json::from_value(value).unwrap();
+        assert_eq!(recovered.content_type, None);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn recovery_preserves_completed_unknown_length_stream() {
         let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
@@ -2562,6 +2609,7 @@ mod tests {
             }],
             resumable: true,
             workers: 1,
+            content_type: Some("application/octet-stream".into()),
             etag: None,
             last_modified: None,
             stream_eof: true,

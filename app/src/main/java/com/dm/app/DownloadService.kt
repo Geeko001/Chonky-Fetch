@@ -34,6 +34,7 @@ class DownloadService : Service() {
     private val transferLocks = ConcurrentHashMap<String, Any>()
     private val nativeReady = AtomicBoolean(false)
     private val shutdownQueued = AtomicBoolean(false)
+    private val idleStopRequested = AtomicBoolean(false)
     private val tick = object : Runnable { override fun run() { refresh(); handler.postDelayed(this, 1000) } }
     override fun onCreate() {
         super.onCreate()
@@ -53,6 +54,7 @@ class DownloadService : Service() {
     }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        idleStopRequested.set(false)
         startForeground(12, notification("Managing transfers", 0))
         when (intent?.action) {
             "ADD" -> {
@@ -94,7 +96,13 @@ class DownloadService : Service() {
             else {
                 val finalUrl = probe.optString("final_url", direct.url)
                 val fallbackName = Uri.parse(finalUrl).lastPathSegment?.takeIf { it.isNotBlank() } ?: "download"
-                val resolvedName = safeDisplayName(name.ifBlank { probe.optString("filename").ifBlank { fallbackName } })
+                val naming = chooseDownloadName(
+                    name,
+                    probe.optString("filename"),
+                    fallbackName,
+                    probe.optString("content_type"),
+                )
+                val resolvedName = safeDisplayName(naming.name)
                 val created = JSONObject(NativeEngine.create(direct.url, resolvedName, settings.getInt("workers", 4), settings.getBoolean("resumable", true)))
                 if (created.optBoolean("ok")) NativeEngine.start(created.getString("id"))
                 else getSharedPreferences("events", MODE_PRIVATE).edit().putString("error", created.optString("error")).apply()
@@ -162,10 +170,17 @@ class DownloadService : Service() {
         if (!nativeReady.get()) return
         try {
             val all = JSONArray(NativeEngine.list()); var active = 0; var total = 0L; var done = 0L
-            for (i in 0 until all.length()) { val x = all.getJSONObject(i); if (x.optString("status") == "downloading") { active++; total += x.optLong("total"); done += x.optLong("downloaded") }; if (x.optString("status") == "completed") publish(x) }
+            var keepsServiceAlive = false
+            for (i in 0 until all.length()) {
+                val x = all.getJSONObject(i)
+                val status = x.optString("status")
+                if (status == "downloading") { active++; total += x.optLong("total"); done += x.optLong("downloaded") }
+                if (status == "queued") keepsServiceAlive = true
+                if (status == "completed") publish(x)
+            }
             val publicationPending = publishing.isNotEmpty() || hasPublicationRetry()
-            if (active > 0 || pending.get() > 0 || publicationPending) startForeground(12, notification(if(active>0)"$active active transfer${if(active==1) "" else "s"}" else if (publicationPending) "Publishing completed downloads" else "Preparing transfer", if(total>0)(done*100/total).toInt() else 0))
-            else { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+            if (active > 0 || pending.get() > 0 || publicationPending || keepsServiceAlive) startForeground(12, notification(if(active>0)"$active active transfer${if(active==1) "" else "s"}" else if (publicationPending) "Publishing completed downloads" else "Preparing transfer", if(total>0)(done*100/total).toInt() else 0))
+            else { idleStopRequested.set(true); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
         } catch (_: Exception) { }
     }
     private fun hasPublicationRetry(): Boolean = getSharedPreferences("published", MODE_PRIVATE)
@@ -218,7 +233,10 @@ class DownloadService : Service() {
         val sourceSize = source.length()
         if (expectedSize >= 0 && sourceSize != expectedSize) throw IOException("Completed file size does not match transfer size")
         val displayName = safeDisplayName(item.optString("name", "download"))
-        val mimeType = URLConnection.guessContentTypeFromName(displayName) ?: "application/octet-stream"
+        val storedType = normalizeContentType(item.optString("content_type"))
+        val mimeType = if (isGenericContentType(storedType)) {
+            URLConnection.guessContentTypeFromName(displayName) ?: "application/octet-stream"
+        } else storedType
         if (Build.VERSION.SDK_INT < 29) {
             publishLegacy(source, displayName, mimeType, expectedSize, prefs, id)
             return
@@ -364,5 +382,10 @@ class DownloadService : Service() {
         commandExecutor.shutdown()
     }
     override fun onTimeout(startId: Int, fgsType: Int) { queueEngineShutdown(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId) }
-    override fun onDestroy() { handler.removeCallbacks(tick); queueEngineShutdown(); publicationExecutor.shutdown(); super.onDestroy() }
+    override fun onDestroy() {
+        handler.removeCallbacks(tick)
+        if (!idleStopRequested.get()) queueEngineShutdown() else commandExecutor.shutdown()
+        publicationExecutor.shutdown()
+        super.onDestroy()
+    }
 }

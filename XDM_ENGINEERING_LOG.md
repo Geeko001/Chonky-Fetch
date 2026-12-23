@@ -308,3 +308,43 @@
 - X: developer app/API entitlement, applicable OAuth scopes, and an authorized public or account-visible test post. Do not send access tokens in chat.
 
 Until those inputs exist, adding functional-looking platform adapters would either be unusable or would depend on disallowed scraping.
+
+## 2026-12-24 — Device bug fixes: resume race and type-safe publication
+
+### Issue: Resume/start race during remote revalidation
+
+**Milestone:** 2 / transfer coordination
+
+**Severity:** Critical
+
+**File and function:** `rust/src/lib.rs`, `schedule_run`; `DownloadService.kt`, `refresh` and `onDestroy`
+
+**Problem:** A queued or resumed transfer could remain invisible as active while Rust was probing the remote resource. The service's one-second idle check could call `stopSelf`, and `onDestroy` then shut down the native engine. The result was an interrupted transfer at zero bytes and a Resume action that appeared to do nothing.
+
+**Root cause:** The worker changed the status to `downloading` only after revalidation. The service counted only `downloading` as active and always shut down native work from `onDestroy`.
+
+**Fix implemented:** `schedule_run` now accepts only valid start/resume states, marks the transfer `downloading` and persists that state synchronously before spawning the worker, and records a visible failure if this persistence fails. The worker keeps the existing queued-start behavior without adding an unnecessary second probe, while resumed non-queued states still revalidate. `DownloadService.refresh` keeps the service alive for queued work without counting it as actively downloading. Idle self-stops are tracked and skip native shutdown; timeout/real teardown still shuts the engine down.
+
+**Regression test:** The Rust suite continues to cover start/control, pause, cancellation and resume behavior. A slow-probe regression test was attempted but was not retained because the local test server could deadlock on Windows while cancellation was joining; the production property is directly enforced by the synchronous state transition and remains pending device validation.
+
+**Verification:** `cargo test --manifest-path rust/Cargo.toml --quiet`: **34 passed, 0 failed** after the compatibility test was added; Cargo check, Clippy, formatting and diff checks passed on the final clean run.
+
+**Remaining limitation:** Android service behavior must still be tested on a phone with the 100 MB acceptance scenario.
+
+### Issue: Extensionless files published with generic MIME
+
+**Milestone:** 3
+
+**Severity:** High
+
+**File and function:** `rust/src/lib.rs`, `Transfer`/native create/revalidation; `DownloadNaming.kt`; `DownloadService.kt`, `addTransfer` and `publishCompleted`; `MainActivity.kt`, Add screen
+
+**Problem:** A custom name such as `trail v2` discarded the probed `image/png` type. Publication guessed MIME from the extension, produced `application/octet-stream`, and gallery applications ignored the image.
+
+**Root cause:** The transfer record did not persist `content_type`, and filename selection happened without a type policy.
+
+**Fix implemented:** Added optional serde-defaulted `content_type` to Rust transfer state, populated it at creation and refreshed it during remote reconciliation. Added shared Kotlin naming policy that normalizes MIME, maps common types to extensions, preserves valid server/user base names, replaces mismatched extensions, labels dangerous APK types, and leaves unknown generic resources without an invented extension. The Add screen now requires probing before start, shows the detected type/size/range result, pre-fills the final filename with its extension, locks the extension while the user edits the base name, and shows mismatch notes. Publication uses stored non-generic MIME first and only falls back to filename guessing for generic/missing types. Existing state files without `content_type` deserialize safely.
+
+**Regression test:** Added Rust legacy-state deserialization coverage for missing `content_type`; existing probe/content-type tests remain passing. Kotlin naming and MediaStore behavior remain source-level until Android compilation/device testing.
+
+**Verification:** Host Rust suite and checks passed. Manual device acceptance remains required for PNG publication, explicit extensions, Content-Disposition names and legacy upgrade recovery.
