@@ -371,7 +371,7 @@ class DownloadService : Service() {
     private fun notification(text:String,progress:Int):Notification {
         val intent=packageManager.getLaunchIntentForPackage(packageName)
         val pending=PendingIntent.getActivity(this,0,intent,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Builder(this,channel).setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle(getString(R.string.app_name)).setContentText(text).setContentIntent(pending).setOngoing(true).setProgress(100,progress,false).build()
+        return Notification.Builder(this,channel).setSmallIcon(R.drawable.ic_notification).setContentTitle(getString(R.string.app_name)).setContentText(text).setContentIntent(pending).setOngoing(true).setProgress(100,progress,false).build()
     }
     override fun onTaskRemoved(rootIntent: Intent?) { super.onTaskRemoved(rootIntent) }
     private fun queueEngineShutdown() {

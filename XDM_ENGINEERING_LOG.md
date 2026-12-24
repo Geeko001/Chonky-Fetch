@@ -348,3 +348,83 @@ Until those inputs exist, adding functional-looking platform adapters would eith
 **Regression test:** Added Rust legacy-state deserialization coverage for missing `content_type`; existing probe/content-type tests remain passing. Kotlin naming and MediaStore behavior remain source-level until Android compilation/device testing.
 
 **Verification:** Host Rust suite and checks passed. Manual device acceptance remains required for PNG publication, explicit extensions, Content-Disposition names and legacy upgrade recovery.
+
+## 2026-12-24 — ChonkyFetch rebrand, Chunk 1
+
+- Applied the Chunk 1 visual identity in `MainActivity.kt`: light cream `#FFF7EC` canvas with white cards; dark `#1E1811` canvas with `#2A2118` cards; `#2B2118` light text, `#8A7B6B` muted text, tangerine `#FF7A1A`, matcha `#5FA860`, and soft red `#E0524D`. Removed monospace UI labels and changed the header brand and tagline to **ChonkyFetch** / **Big files. Chonky downloads.**
+- Set the visible launcher/app name to **ChonkyFetch**. `applicationId` remains `com.dm.app`.
+- Copied the 19 APK assets from `Mascot/` into `app/src/main/res/drawable-nodpi/` with the exact requested mapping:
+  - `chonku_body_parts.png` → `chonku_body_parts.png`
+  - `chonku_header.png` → `chonku_header.png`
+  - `chonku_sleeping.png` → `chonku_sleeping.png`
+  - `chonku_eating.png` → `chonku_eating.png`
+  - `chonku_loaf.png` → `chonku_loaf.png`
+  - `chonku_empty_bowl.png` → `chonku_empty_bowl.png`
+  - `chonku_headshake.png` → `chonku_headshake.png`
+  - `chonku_happy.png` → `chonku_happy.png`
+  - `chunk_cube.png` → `chunk_cube.png`
+  - `link_icon.png` → `link_icon.png`
+  - `paw_mark.png` → `paw_mark.png`
+  - `paw_pattern.png` → `paw_pattern.png`
+  - `ic_launcher_foreground.png` → `ic_launcher_foreground.png`
+  - `logo_lockup.png` → `logo_lockup.png`
+  - `ic_notification.png` → `ic_notification.png`
+  - `chonku_belly_slim.png` → `chonku_belly_1.png`
+  - `chonku_belly_medium.png` → `chonku_belly_2.png`
+  - `chonku_belly_round.png` → `chonku_belly_3.png`
+  - `chonku_belly_very_round.png` → `chonku_belly_4.png`
+  - `play_feature_graphic.png` stays in `Mascot/` for Play Store use and is not packaged.
+- `chonku_sniffing.png` is absent. No sniffing resource is referenced in this chunk; it must only be referenced after a same-size placeholder is supplied. The source `Mascot/` folder was left untouched.
+- Checkerboard transparency review: `chonku_header.png` and `paw_pattern.png` were visually inspected; neither shows a baked checkerboard. A complete visual or pixel-level audit of all PNGs was not available in this environment, so remaining assets are **not verified** for this property.
+- Source checks: exact destination count is 19; source folder still contains the original 20 files; no Rust engine, `DownloadService`, `DownloadNaming`, or `SourceAdapters` files were edited. No APK build or Git push was run. Android compilation/device behavior remain unverified.
+- **Next chunk (Chunk 2):** continue the rebrand in the app UI by integrating the supplied Chonky mascot artwork into the branded screens and empty states, while preserving the existing download behavior and resource names.
+## 2026-12-24 - ChonkyFetch rebrand, Chunk 2: Home / Downloads
+
+- Replaced the Home header text with `R.drawable.logo_lockup` at about 44 dp high and kept Settings at the right. Added a rounded paste-link card with the link icon, editable text, and Fetch action. Fetch or tapping the bar opens the existing Add screen and carries the entered text over.
+- Added Active and Completed sections, hidden when empty. Active cards show the filename, plain status, rounded progress, percentage, byte totals, speed and ETA when available, plus Pause/Resume, Cancel and Details. Completed cards show the filename, size, green Done and Details. The empty state uses `chonku_sleeping`, the requested message and first-file action.
+- Removed the Add navigation tab. Navigation now contains Downloads and Settings; a floating add button opens Add. Details retains no bottom bar. The warm background-sync and error rows remain.
+- Checkerboard review: `logo_lockup.png` and `chonku_sleeping.png` were visually inspected on the preview background. Both have transparent top-left pixels and neither shows a baked checkerboard or box background.
+- Source review confirmed the Add form and its probe/start behavior were retained. `git diff --check` passed. No APK build or push was run. UI behavior is source-inspected only; Android compile and device behavior are unverified.
+- No Rust engine, `DownloadService`, `DownloadNaming`, or `SourceAdapters` files were changed.
+- **Exact next chunk: Chunk 3 - redesign the existing Add screen as the Add bottom sheet.** Keep the current probe, type-safe filename, and start behavior intact while implementing that UI.
+## 2026-12-24 - ChonkyFetch rebrand, Chunks 3 and 4: Add sheet and Details
+
+### Chunk 3 - Add bottom sheet
+- Replaced the full-screen Add route with a `ModalBottomSheet` over Downloads. Fetch, the paste card, floating add, and a shared URL open it. Dismissal returns to Downloads and keeps the current form state; successful Fetch starts the existing service action and clears the form.
+- Kept `SourceAdapterRegistry.resolve`, `NativeEngine.probe`, and `chooseDownloadName`. Added the 600 ms URL debounce and Check link action, live Settings worker count, probe metadata card, error states, and page-specific headshake state. The missing sniffing asset has a code comment only; no resource reference was added.
+
+### Chunk 4 - Details
+- Added status-driven Chonku art, loaf/error/completion copy, and belly progress frames crossfaded by real transfer progress. Chunks render from the engine-provided list with per-chunk progress; unknown-size transfers omit the grid and show bytes received.
+- Consolidated percent, byte totals, speed and ETA in one stats card. Added pause/resume/cancel controls, publication retry, and Open/Share intents using `published/uri_<id>` when present. If no URI is stored, the UI explains that publication is still underway or that the published location is unavailable.
+
+### Verification and limitations
+- Source review confirmed the Add classifier/probe/name policy remains in use, the worker count is read from the Settings preference, the chunk count is data-driven, and Open/Share use the service's saved publication URI. `git diff --check` passed. No APK build, push, Rust change, `DownloadService` change, `DownloadNaming` change, or `SourceAdapters` change was made. Android compilation and device behavior remain unverified.
+- Checkerboard review of the images used by Chunks 3 and 4: `paw_mark.png`, `chonku_headshake.png`, `chonku_eating.png`, `chonku_loaf.png`, `chonku_empty_bowl.png`, `chonku_happy.png`, `chonku_header.png`, and `chonku_belly_1.png` through `chonku_belly_4.png`. **No baked checkerboard or box background was visible.**
+- **Exact next chunk: Chunk 5 - Settings and onboarding.**
+## 2026-12-25 - ChonkyFetch rebrand, Chunks 5 and 6 and sniffing art
+
+### Sniffing image
+- Added `Mascot/chonku_sniffing.png` to `app/src/main/res/drawable-nodpi/chonku_sniffing.png`. Source and copy SHA-256 hashes match. The file is exactly named, 1254 x 1254, RGBA; all four corner alpha values are 0 and an artwork center pixel alpha is 254. Visual review shows the same Chonku character and no baked checkerboard.
+- The Add sheet displays this art at 120 dp during probing. The prior missing-image comment was removed.
+
+### Chunk 5 - Settings and onboarding
+- Added first-launch onboarding with a separate saved completion preference, light paw-pattern background, happy Chonku, six staggered one-shot cube animations, and static behavior when the animator duration scale is zero. Allow requests notifications on API 33+ or the existing storage permission on API 23-28; Not now skips. Startup no longer prompts for permission. Download controls remain usable without notification permission.
+- Restyled Settings with resumable toggle, a 1-8 connection stepper, System/Light/Dark theme persisted as `prefs/theme`, notification state and system settings entry, clear and reset actions, and About/version content. Existing `prefs/resumable` and `prefs/workers` keys remain. Onboarding completion is in a separate preferences file so Reset cannot make onboarding repeat.
+
+### Chunk 6 - final branding
+- Added adaptive launcher icon resources with cream background and `ic_launcher_foreground`; manifest declares icon and round icon. App label remains `ChonkyFetch` and application ID remains `com.dm.app`.
+- Changed only the small-icon reference line in `DownloadService.kt` to `R.drawable.ic_notification`; no service logic changed.
+- Rewrote README for ChonkyFetch with direct-file, chunked and resumable behavior only; it does not claim platform media downloads.
+- `drawable-nodpi` contains 20 PNG files totaling **16,525,264 bytes (15.76 MiB)**.
+
+### Checks and verification
+- `cargo test --manifest-path rust/Cargo.toml`: **34 passed, 0 failed**.
+- `cargo check --manifest-path rust/Cargo.toml`: **passed**.
+- `cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings`: **passed**.
+- `cargo fmt --manifest-path rust/Cargo.toml -- --check`: **passed**.
+- `git diff --check`: **passed**.
+- Static drawable check: **18 distinct R.drawable references, 18 matching drawable-nodpi files, 0 missing**. Manifest, adaptive icon and color XML parsed successfully. Sniffing source/copy hashes match.
+- No APK was built. Android compilation and phone behavior are **not verified**. In particular, onboarding prompts, theme switching, system notification settings, launcher masks and published-file Open/Share need APK/device verification.
+- No Rust source, `DownloadNaming.kt`, or `SourceAdapters.kt` was edited. In `DownloadService.kt`, only the notification small icon reference changed.
+
+**Rebrand chunks 1-6 are complete in source. Next step: build the APK outside this task and test onboarding, permissions, themes, launcher/notification icons, Add, details and publication actions on a phone.**

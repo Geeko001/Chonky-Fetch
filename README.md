@@ -1,17 +1,16 @@
-# XpressDownloadManager
+# ChonkyFetch
 
-XpressDownloadManager (xDM) is a personal download manager for Android phones. Version 0.1 Alpha targets `arm64-v8a` and combines a Kotlin + Jetpack Compose app with a native Rust transfer engine connected through JNI.
+ChonkyFetch is an Android app for direct file downloads. The Kotlin and Jetpack Compose app uses a Rust transfer engine through JNI. Its Android application ID is `com.dm.app`.
 
-## Alpha features
+## What it does
 
-- Probe HTTP links and use range requests when the server supports them, with a sequential-stream fallback when it does not.
-- Divide downloads into size-scaled chunks, run up to eight workers, and let idle workers split large remaining ranges.
-- Save chunk progress at 25%, 50%, 75%, and 100% checkpoints for resumable transfers.
-- Show smoothed transfer speed and progress in the app and a `dataSync` foreground-service notification.
-- Manage downloads across four screens: Downloads, Add Download, Download Details, and Settings.
-- Publish completed files to Android Downloads.
+- Accepts direct HTTP or HTTPS file links and probes the resource before downloading.
+- Uses HTTP byte ranges and multiple chunks when the server supports them; uses a single stream when it does not.
+- Saves chunk progress for resumable downloads.
+- Shows download progress and transfer speed, and runs downloads through an Android foreground service.
+- Publishes completed files to the Android Downloads collection where supported by the device's Android version.
 
-The Android application ID is `com.dm.app`. This alpha builds for Android API 35 and uses the Android NDK to package the Rust library.
+The app does not provide YouTube, Instagram, Facebook, or other platform media downloads. A webpage link is not treated as a direct file.
 
 ## Build a debug APK on Windows
 
@@ -35,7 +34,7 @@ The APK is created at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## GitHub Actions
 
-The `XpressDownloadManager Android APK` workflow runs on pushes to `main` and can also be started manually from the Actions tab. It builds the Rust library and Android debug APK, then uploads an artifact named `xdm-debug-apk`.
+The Android APK workflow runs on pushes to `main` and can also be started manually from the Actions tab. It builds the Rust library and Android debug APK, then uploads an artifact named `xdm-debug-apk`.
 
 ## Source access and license
 
