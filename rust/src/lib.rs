@@ -30,6 +30,68 @@ struct Chunk {
     current: u64,
     checkpoints: [bool; 4],
 }
+/// Pass-local recent-window rate tracker. Never serialized: only the derived
+/// `speed` and `stalled` fields are part of the JSON response schema.
+#[derive(Clone, Debug)]
+struct SpeedTracker {
+    samples: VecDeque<(Instant, u64)>,
+    smoothed: f64,
+    last_progress: Option<Instant>,
+}
+impl Default for SpeedTracker {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            smoothed: 0.0,
+            last_progress: None,
+        }
+    }
+}
+impl SpeedTracker {
+    fn record(&mut self, bytes: u64, now: Instant) -> (f64, bool) {
+        if self
+            .last_progress
+            .is_some_and(|last| now.duration_since(last) >= SPEED_STALL_AFTER)
+        {
+            self.reset();
+        }
+        self.samples.push_back((now, bytes));
+        let cutoff = now.checked_sub(SPEED_WINDOW).unwrap_or(now);
+        while self.samples.front().is_some_and(|(at, _)| *at < cutoff) {
+            self.samples.pop_front();
+        }
+        let window_bytes: u64 = self.samples.iter().map(|(_, count)| *count).sum();
+        let oldest = self.samples.front().map(|(at, _)| *at).unwrap_or(now);
+        let elapsed = now.duration_since(oldest).as_secs_f64().max(0.25);
+        let rate = window_bytes as f64 / elapsed;
+        self.smoothed = if self.smoothed <= 0.0 {
+            rate
+        } else {
+            0.6 * self.smoothed + 0.4 * rate
+        };
+        self.last_progress = Some(now);
+        (self.smoothed, false)
+    }
+    fn sample(&mut self, now: Instant) -> (f64, bool) {
+        let stalled = self
+            .last_progress
+            .is_none_or(|last| now.duration_since(last) >= SPEED_STALL_AFTER);
+        if stalled {
+            self.reset();
+            return (0.0, true);
+        }
+        let cutoff = now.checked_sub(SPEED_WINDOW).unwrap_or(now);
+        while self.samples.front().is_some_and(|(at, _)| *at < cutoff) {
+            self.samples.pop_front();
+        }
+        (self.smoothed, false)
+    }
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.smoothed = 0.0;
+        self.last_progress = None;
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Transfer {
     id: String,
@@ -52,6 +114,11 @@ struct Transfer {
     last_modified: Option<String>,
     #[serde(default)]
     stream_eof: bool,
+    /// Additive backwards-compatible field: true when no bytes arrived recently.
+    #[serde(default)]
+    stalled: bool,
+    #[serde(skip)]
+    speed_tracker: SpeedTracker,
 }
 #[derive(Default)]
 struct RunControl {
@@ -74,7 +141,130 @@ const STOP_CANCEL: u8 = 2;
 const STOP_SHUTDOWN: u8 = 3;
 const STOP_FAILURE: u8 = 4;
 const STOP_RANGE_REJECTED: u8 = 5;
-const MAX_RANGE_RETRIES: usize = 2;
+// One owner for a run's stop reason. Precedence:
+// CANCEL > PAUSE/SHUTDOWN > FAILURE > RANGE_REJECTED > NONE.
+const MAX_TRANSIENT_ATTEMPTS: usize = 6;
+// Production retry policy: 1s/2s/4s/8s/16s capped at 30s, jittered 75-100%.
+#[cfg(not(test))]
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+#[cfg(not(test))]
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+// Shortened only under cfg(test) so retry exhaustion tests stay deterministic.
+#[cfg(test)]
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
+#[cfg(test)]
+const RETRY_MAX_DELAY: Duration = Duration::from_millis(40);
+/// Per-read body idle timeout in production: a half-open mobile socket fails
+/// in 20 seconds instead of hanging until the 24-hour client timeout.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const SPEED_WINDOW: Duration = Duration::from_secs(4);
+const SPEED_STALL_AFTER: Duration = Duration::from_secs(2);
+
+fn body_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(300)
+    }
+    #[cfg(not(test))]
+    {
+        BODY_IDLE_TIMEOUT
+    }
+}
+
+fn stop_priority(reason: u8) -> u8 {
+    match reason {
+        STOP_CANCEL => 4,
+        STOP_PAUSE | STOP_SHUTDOWN => 3,
+        STOP_FAILURE => 2,
+        STOP_RANGE_REJECTED => 1,
+        _ => 0,
+    }
+}
+/// Atomically records `reason` only when it outranks the current owner.
+/// Returns the winning reason.
+fn claim_stop_reason(job: &Live, reason: u8) -> u8 {
+    let mut current = job.stop_reason.load(Ordering::SeqCst);
+    loop {
+        if stop_priority(reason) <= stop_priority(current) {
+            return current;
+        }
+        match job.stop_reason.compare_exchange_weak(
+            current,
+            reason,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return reason,
+            Err(actual) => current = actual,
+        }
+    }
+}
+/// Clears a transient internal signal only if no higher-priority stop owns the run.
+fn clear_stop_reason_if_owned(job: &Live, reason: u8) -> bool {
+    job.stop_reason
+        .compare_exchange(reason, STOP_NONE, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+/// At run start, clear the previous stop reason so a new run can be claimed.
+/// A CANCEL is never discarded. An explicit RESUME clears a prior PAUSE or
+/// SHUTDOWN; on an initial START, a user stop arriving before the run was
+/// claimed is preserved and wins instead.
+fn reset_stop_reason_for_run(job: &Live, resume: bool) -> bool {
+    let mut current = job.stop_reason.load(Ordering::SeqCst);
+    loop {
+        if current == STOP_CANCEL
+            || (!resume && stop_priority(current) >= stop_priority(STOP_PAUSE))
+        {
+            return false;
+        }
+        match job.stop_reason.compare_exchange_weak(
+            current,
+            STOP_NONE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+/// RAII split-eligibility guard: `can_split[index]` is false while this worker
+/// holds an outstanding body read, and is restored on every exit (including
+/// idle timeout, transport error and cancellation) so a free worker can steal
+/// the remaining tail.
+struct SplitGuard<'a> {
+    can_split: &'a Mutex<Vec<bool>>,
+    index: usize,
+}
+impl<'a> SplitGuard<'a> {
+    fn acquire(can_split: &'a Mutex<Vec<bool>>, index: usize) -> Self {
+        if let Ok(mut split) = can_split.lock() {
+            if index < split.len() {
+                split[index] = false;
+            }
+        }
+        Self { can_split, index }
+    }
+}
+impl Drop for SplitGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut split) = self.can_split.lock() {
+            if self.index < split.len() {
+                split[self.index] = true;
+            }
+        }
+    }
+}
+fn record_speed(data: &mut Transfer, bytes: u64, now: Instant) {
+    let (speed, stalled) = data.speed_tracker.record(bytes, now);
+    data.speed = speed;
+    data.stalled = stalled;
+}
+fn sample_speed(data: &mut Transfer, now: Instant) {
+    let (speed, stalled) = data.speed_tracker.sample(now);
+    data.speed = speed;
+    data.stalled = stalled;
+}
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static JOBS: OnceLock<Mutex<HashMap<String, Arc<Live>>>> = OnceLock::new();
@@ -322,8 +512,11 @@ fn should_sniff_html(headers: &reqwest::header::HeaderMap) -> bool {
         || content_type.eq_ignore_ascii_case("application/octet-stream")
         || content_type.eq_ignore_ascii_case("binary/octet-stream")
 }
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504)
+}
 fn error_for_status(status: reqwest::StatusCode) -> String {
-    match status.as_u16() {
+    let message = match status.as_u16() {
         401 => "Authentication required (HTTP 401). Provide access through a supported authorized source.".into(),
         403 => "Access forbidden (HTTP 403). This resource does not permit the current request.".into(),
         404 | 410 => format!("Resource not found or expired (HTTP {}).", status.as_u16()),
@@ -332,21 +525,122 @@ fn error_for_status(status: reqwest::StatusCode) -> String {
         500..=599 => format!("The download server is unavailable (HTTP {}).", status.as_u16()),
         412 => "__resource_changed__".into(),
         code => format!("The server rejected the request (HTTP {code})."),
+    };
+    if is_transient_status(status) {
+        format!("retryable:{message}")
+    } else {
+        message
     }
+}
+fn is_transient_error(error: &str) -> bool {
+    error.starts_with("timeout:")
+        || error.starts_with("connect:")
+        || error.starts_with("network:")
+        || error.starts_with("dns:")
+        || error.starts_with("retryable:")
+}
+fn backoff_delay(attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5) as u32;
+    let base = RETRY_BASE_DELAY
+        .saturating_mul(1u32 << shift)
+        .min(RETRY_MAX_DELAY);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    // Jitter between 75% and 100% of the capped exponential delay.
+    base.mul_f64((750 + (nanos % 251)) as f64 / 1000.0)
+}
+async fn sleep_backoff(
+    mut cancellation: tokio::sync::watch::Receiver<bool>,
+    attempt: usize,
+) -> Result<(), String> {
+    if *cancellation.borrow() {
+        return Err("__stopped__".into());
+    }
+    tokio::select! {
+        biased;
+        _ = cancellation.changed() => Err("__stopped__".into()),
+        _ = tokio::time::sleep(backoff_delay(attempt)) => Ok(()),
+    }
+}
+fn redirect_is_downgrade(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    previous.last().is_some_and(|url| url.scheme() == "https") && next.scheme() != "https"
 }
 fn build_client(timeout: Duration) -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(timeout)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if redirect_is_downgrade(attempt.previous(), attempt.url()) {
+                attempt.error("HTTPS-only downloads reject redirects to plain HTTP")
+            } else {
+                attempt.follow()
+            }
+        }))
         .user_agent("XpressDownloadManager/0.1")
         .build()
         .map_err(|e| e.to_string())
 }
+/// Test-only client for loopback HTTP fixtures. Never reachable in production.
+#[cfg(test)]
+fn build_http_test_client(timeout: Duration) -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(timeout)
+        .user_agent("XpressDownloadManager/0.1")
+        .build()
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(test))]
+fn allow_plain_http(_url: &reqwest::Url) -> bool {
+    false
+}
+#[cfg(test)]
+fn allow_plain_http(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+}
+fn client_for_url_with_timeout(_url: &str, timeout: Duration) -> Result<Client, String> {
+    #[cfg(test)]
+    if reqwest::Url::parse(_url)
+        .ok()
+        .is_some_and(|parsed| allow_plain_http(&parsed))
+    {
+        return build_http_test_client(timeout);
+    }
+    build_client(timeout)
+}
+fn client_for_url(url: &str) -> Result<Client, String> {
+    client_for_url_with_timeout(url, Duration::from_secs(30))
+}
+/// Public probe/create entry points must reject plain HTTP before any network
+/// request; internal loopback fixtures use a separate test-only client.
+fn https_only(url: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|_| "Invalid URL. Enter a complete HTTPS address.".to_owned())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("Only HTTPS links are supported. Use a direct https:// file URL.".into());
+    }
+    Ok(parsed.to_string())
+}
+fn ensure_https_response(response: &reqwest::Response) -> Result<(), String> {
+    if response.url().scheme() != "https" && !allow_plain_http(response.url()) {
+        return Err("Only HTTPS links are supported. Use a direct https:// file URL.".into());
+    }
+    Ok(())
+}
 async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
     let parsed_url = reqwest::Url::parse(url.trim())
-        .map_err(|_| "Invalid URL. Enter a complete HTTP or HTTPS address.".to_owned())?;
-    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
-        return Err("Unsupported URL protocol. xDM currently supports HTTP and HTTPS.".into());
+        .map_err(|_| "Invalid URL. Enter a complete HTTPS address.".to_owned())?;
+    if parsed_url.host_str().is_none() {
+        return Err("Invalid URL. Enter a complete HTTPS address.".into());
+    }
+    if parsed_url.scheme() == "http" && !allow_plain_http(&parsed_url) {
+        return Err("Only HTTPS links are supported. Use a direct https:// file URL.".into());
+    }
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err("Unsupported URL protocol. ChonkyFetch supports HTTPS links only.".into());
     }
     let request_url = parsed_url.to_string();
     let head = client.head(&request_url).send().await;
@@ -377,6 +671,7 @@ async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
         .send()
         .await
         .map_err(map_request_error)?;
+    ensure_https_response(&response)?;
     let final_url = response.url().to_string();
     if response.status().as_u16() == 416 && head_total == 0 {
         return Ok(ProbeInfo {
@@ -407,7 +702,9 @@ async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
     if !is_explicit_html_download(response.url(), response.headers())
         && should_sniff_html(response.headers())
     {
-        if let Some(prefix) = response.chunk().await.map_err(map_request_error)? {
+        let (_probe_sender, mut probe_cancel) = tokio::sync::watch::channel(false);
+        let prefix = next_body_chunk(&mut response, &mut probe_cancel, body_idle_timeout()).await?;
+        if let Some(prefix) = prefix {
             if body_looks_like_html(&prefix) {
                 return Err("The URL returned an HTML webpage, not a direct downloadable resource. Use a direct file URL or a supported source resolver.".into());
             }
@@ -473,7 +770,7 @@ async fn probe_with(client: &Client, url: &str) -> Result<ProbeInfo, String> {
     })
 }
 async fn probe(url: &str) -> Result<ProbeInfo, String> {
-    probe_with(&build_client(Duration::from_secs(30))?, url).await
+    probe_with(&client_for_url(url)?, url).await
 }
 fn validators_for(t: &Transfer) -> Validators {
     Validators {
@@ -616,6 +913,8 @@ fn corrupt_state_placeholder(id: String, directory: &Path) -> Transfer {
         etag: None,
         last_modified: None,
         stream_eof: false,
+        stalled: false,
+        speed_tracker: SpeedTracker::default(),
     }
 }
 #[no_mangle]
@@ -670,6 +969,13 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_init<'a>(
             if transfer.status == "downloading" {
                 transfer.status = "interrupted".into();
             }
+            if https_only(&transfer.url).is_err() {
+                transfer.status = "failed".into();
+                transfer.error =
+                    "Only HTTPS links are supported. Use a direct https:// file URL.".into();
+                transfer.speed = 0.0;
+                transfer.stalled = false;
+            }
             let live = Arc::new(Live {
                 data: Mutex::new(transfer.clone()),
                 directory,
@@ -698,7 +1004,7 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_probe<'a>(
     let u = jstr(&mut e, url);
     out(
         &mut e,
-        match runtime().block_on(probe(&u)) {
+        match https_only(&u).and_then(|_| runtime().block_on(probe(&u))) {
             Ok(info) => json(
                 serde_json::json!({"ok":true,"size":info.total,"ranges":info.accepts_ranges,"content_type":info.content_type,"filename":info.filename,"final_url":info.final_url}),
             ),
@@ -717,56 +1023,60 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_create<'a>(
 ) -> jni::sys::jstring {
     let u = jstr(&mut e, url);
     let n = jstr(&mut e, name);
-    let result = runtime().block_on(probe(&u)).and_then(|info| {
-        let id = uuid::Uuid::new_v4().to_string();
-        let total = info.total;
-        let count = if total == 0 || !info.accepts_ranges || !info.validators.can_pin() {
-            1
-        } else {
-            ((total / 8_388_608).clamp(1, 8) as usize).min((workers.max(1) as usize) * 2)
-        };
-        let chunks = make_chunks(total, if info.accepts_ranges { count } else { 1 });
-        let t = Transfer {
-            id: id.clone(),
-            url: u.clone(),
-            name: if n.trim().is_empty() {
-                "download".into()
+    let result = https_only(&u)
+        .and_then(|_| runtime().block_on(probe(&u)))
+        .and_then(|info| {
+            let id = uuid::Uuid::new_v4().to_string();
+            let total = info.total;
+            let count = if total == 0 || !info.accepts_ranges || !info.validators.can_pin() {
+                1
             } else {
-                n.clone()
-            },
-            total,
-            accepts_ranges: info.accepts_ranges,
-            downloaded: 0,
-            speed: 0.0,
-            status: "queued".into(),
-            error: String::new(),
-            chunks,
-            resumable: resumable != 0,
-            workers: workers.clamp(1, 8) as usize,
-            content_type: info.content_type,
-            etag: info.validators.etag,
-            last_modified: info.validators.last_modified,
-            stream_eof: false,
-        };
-        let directory = dir(&id);
-        let live = Arc::new(Live {
-            data: Mutex::new(t),
-            directory: directory.clone(),
-            stop_reason: AtomicU8::new(STOP_NONE),
-            control: Mutex::new(RunControl::default()),
-            run_done: Condvar::new(),
-            cancellation: Mutex::new(None),
-            file_lock: Mutex::new(()),
-            active: Mutex::new(Vec::new()),
-            can_split: Mutex::new(Vec::new()),
+                ((total / 8_388_608).clamp(1, 8) as usize).min((workers.max(1) as usize) * 2)
+            };
+            let chunks = make_chunks(total, if info.accepts_ranges { count } else { 1 });
+            let t = Transfer {
+                id: id.clone(),
+                url: u.clone(),
+                name: if n.trim().is_empty() {
+                    "download".into()
+                } else {
+                    n.clone()
+                },
+                total,
+                accepts_ranges: info.accepts_ranges,
+                downloaded: 0,
+                speed: 0.0,
+                status: "queued".into(),
+                error: String::new(),
+                chunks,
+                resumable: resumable != 0,
+                workers: workers.clamp(1, 8) as usize,
+                content_type: info.content_type,
+                etag: info.validators.etag,
+                last_modified: info.validators.last_modified,
+                stream_eof: false,
+                stalled: false,
+                speed_tracker: SpeedTracker::default(),
+            };
+            let directory = dir(&id);
+            let live = Arc::new(Live {
+                data: Mutex::new(t),
+                directory: directory.clone(),
+                stop_reason: AtomicU8::new(STOP_NONE),
+                control: Mutex::new(RunControl::default()),
+                run_done: Condvar::new(),
+                cancellation: Mutex::new(None),
+                file_lock: Mutex::new(()),
+                active: Mutex::new(Vec::new()),
+                can_split: Mutex::new(Vec::new()),
+            });
+            fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+            save(&live)?;
+            if let Ok(mut m) = jobs().lock() {
+                m.insert(id.clone(), live.clone());
+            }
+            Ok(id)
         });
-        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-        save(&live)?;
-        if let Ok(mut m) = jobs().lock() {
-            m.insert(id.clone(), live.clone());
-        }
-        Ok(id)
-    });
     out(
         &mut e,
         match result {
@@ -848,10 +1158,22 @@ fn schedule_run(job: Arc<Live>, resume: bool) {
             retry_after_stop = true;
             None
         } else {
+            let reason = job.stop_reason.load(Ordering::SeqCst);
+            if reason == STOP_CANCEL
+                || (!resume && stop_priority(reason) >= stop_priority(STOP_PAUSE))
+            {
+                return;
+            }
             let (accepted, needs_revalidation) = job
                 .data
                 .lock()
                 .map(|data| {
+                    let url_ok = reqwest::Url::parse(&data.url).is_ok_and(|parsed| {
+                        parsed.scheme() == "https" || allow_plain_http(&parsed)
+                    });
+                    if !url_ok {
+                        return (false, false);
+                    }
                     if resume {
                         let accepted = matches!(
                             data.status.as_str(),
@@ -863,11 +1185,10 @@ fn schedule_run(job: Arc<Live>, resume: bool) {
                     }
                 })
                 .unwrap_or((false, false));
-            if !accepted {
+            if !accepted || !reset_stop_reason_for_run(&job, resume) {
                 return;
             }
             control.running = true;
-            job.stop_reason.store(STOP_NONE, Ordering::SeqCst);
             let (sender, receiver) = tokio::sync::watch::channel(false);
             if let Ok(mut active_sender) = job.cancellation.lock() {
                 *active_sender = Some(sender);
@@ -890,22 +1211,13 @@ fn schedule_run(job: Arc<Live>, resume: bool) {
             let mut data = job.data.lock().map_err(|e| e.to_string())?;
             data.status = "downloading".into();
             data.error.clear();
+            data.speed = 0.0;
+            data.stalled = false;
+            data.speed_tracker.reset();
         }
         save(&job)
     })() {
-        if let Ok(mut data) = job.data.lock() {
-            data.status = "failed".into();
-            data.error = format!("Could not persist transfer start: {error}");
-        }
-        job.stop_reason.store(STOP_FAILURE, Ordering::SeqCst);
-        if let Ok(mut sender) = job.cancellation.lock() {
-            *sender = None;
-        }
-        if let Ok(mut control) = job.control.lock() {
-            control.running = false;
-        }
-        job.run_done.notify_all();
-        let _ = save(&job);
+        abort_started_run(&job, format!("Could not persist transfer start: {error}"));
         return;
     }
     let worker_job = job.clone();
@@ -913,16 +1225,21 @@ fn schedule_run(job: Arc<Live>, resume: bool) {
         .name("xdm-transfer".into())
         .spawn(move || run(worker_job, cancellation, needs_revalidation))
     {
+        abort_started_run(&job, format!("Could not start transfer worker: {error}"));
+    }
+}
+
+/// Every exit path from a claimed run must notify `run_done` and clear
+/// `control.running`, otherwise JNI pause/cancel/shutdown can block forever.
+fn abort_started_run(job: &Arc<Live>, error: String) {
+    let reason = claim_stop_reason(job, STOP_FAILURE);
+    if reason == STOP_FAILURE {
         if let Ok(mut data) = job.data.lock() {
             data.status = "failed".into();
-            data.error = format!("Could not start transfer worker: {error}");
+            data.error = error;
         }
-        if let Ok(mut control) = job.control.lock() {
-            control.running = false;
-        }
-        job.run_done.notify_all();
-        let _ = save(&job);
     }
+    finish_run(job);
 }
 
 fn reset_payload(job: &Live) -> Result<(), String> {
@@ -931,10 +1248,13 @@ fn reset_payload(job: &Live) -> Result<(), String> {
         .map_err(|e| format!("reset partial file: {e}"))
 }
 
+/// Returns `Ok(true)` when remote revalidation succeeded, `Ok(false)` when a
+/// transient probe failure exhausted the retry budget and left the job paused
+/// (resumable), and `Err` for a permanent error or cancellation.
 async fn reconcile_remote(
     job: &Live,
     mut cancellation: tokio::sync::watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (url, old_total, old_validators, has_progress, resumable, workers) = {
         let data = job.data.lock().map_err(|e| e.to_string())?;
         (
@@ -946,10 +1266,48 @@ async fn reconcile_remote(
             data.workers,
         )
     };
-    let info = tokio::select! {
-        biased;
-        _ = cancellation.changed() => return Err("__stopped__".into()),
-        result = probe(&url) => result?,
+    let client = client_for_url(&url)?;
+    let mut attempt = 0usize;
+    let info = loop {
+        if *cancellation.borrow() || job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
+            return Err("__stopped__".into());
+        }
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.changed() => return Err("__stopped__".into()),
+            result = probe_with(&client, &url) => result,
+        };
+        match result {
+            Ok(info) => break info,
+            Err(error) => {
+                if !is_transient_error(&error)
+                    || job.stop_reason.load(Ordering::SeqCst) != STOP_NONE
+                    || attempt + 1 >= MAX_TRANSIENT_ATTEMPTS
+                {
+                    if is_transient_error(&error)
+                        && job.stop_reason.load(Ordering::SeqCst) == STOP_NONE
+                    {
+                        // Transient probe failures must not terminal-fail a
+                        // resumable transfer: keep payload and validators, pause
+                        // with a readable message so Resume can retry later.
+                        if let Ok(mut data) = job.data.lock() {
+                            if data.status == "downloading" {
+                                data.status = "paused".into();
+                            }
+                            data.error = describe_network_error(&error);
+                            data.speed = 0.0;
+                            data.stalled = false;
+                            data.speed_tracker.reset();
+                        }
+                        let _ = save(job);
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+                attempt += 1;
+                sleep_backoff(cancellation.clone(), attempt).await?;
+            }
+        }
     };
     let same_resource = old_total == info.total && old_validators.matches(&info.validators);
     let preserve = resumable && has_progress && same_resource && info.accepts_ranges;
@@ -979,15 +1337,31 @@ async fn reconcile_remote(
             "Remote resource changed or could not be validated; restarted from the beginning"
                 .into();
     }
-    Ok(())
+    Ok(true)
 }
 
-fn run(
+fn run(job: Arc<Live>, cancellation: tokio::sync::watch::Receiver<bool>, needs_revalidation: bool) {
+    run_with_spawner(job, cancellation, needs_revalidation, |_, task| {
+        thread::Builder::new().name("xdm-worker".into()).spawn(task)
+    });
+}
+
+fn run_with_spawner<F>(
     job: Arc<Live>,
-    mut cancellation: tokio::sync::watch::Receiver<bool>,
+    cancellation: tokio::sync::watch::Receiver<bool>,
     needs_revalidation: bool,
-) {
-    let client = match build_client(Duration::from_secs(60 * 60 * 24)) {
+    spawner: F,
+) where
+    F: Fn(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
+{
+    let url = job
+        .data
+        .lock()
+        .map(|data| data.url.clone())
+        .unwrap_or_default();
+    // Total client lifetime stays bounded; per-read body idle timeout (20s)
+    // is what stops a half-open mobile socket from hanging for hours.
+    let client = match client_for_url_with_timeout(&url, Duration::from_secs(60 * 60 * 24)) {
         Ok(client) => Arc::new(client),
         Err(error) => {
             fail_job(&job, error);
@@ -996,13 +1370,20 @@ fn run(
         }
     };
     if needs_revalidation {
-        if let Err(error) = runtime().block_on(reconcile_remote(&job, cancellation.clone())) {
-            if error != "__stopped__" {
-                fail_job(&job, error);
-                let _ = save(&job);
+        match runtime().block_on(reconcile_remote(&job, cancellation.clone())) {
+            Ok(true) => {}
+            Ok(false) => {
+                finish_run(&job);
+                return;
             }
-            finish_run(&job);
-            return;
+            Err(error) => {
+                if error != "__stopped__" {
+                    fail_job(&job, error);
+                    let _ = save(&job);
+                }
+                finish_run(&job);
+                return;
+            }
         }
     }
 
@@ -1015,26 +1396,26 @@ fn run(
             fail_job(&job, error);
             break;
         }
-        let range_rejected = match run_pass(&job, client.clone(), cancellation.clone()) {
-            Ok(value) => value,
-            Err(error) => {
-                if job.stop_reason.load(Ordering::SeqCst) == STOP_NONE {
-                    fail_job(&job, error);
+        let range_rejected =
+            match run_pass_with_spawner(&job, client.clone(), cancellation.clone(), &spawner) {
+                Ok(value) => value,
+                Err(error) => {
+                    if job.stop_reason.load(Ordering::SeqCst) == STOP_NONE {
+                        fail_job(&job, error);
+                    }
+                    false
                 }
-                false
-            }
-        };
+            };
         if range_rejected {
+            // Never replace the live watch token: a CANCEL/PAUSE may already
+            // have been signalled through it.
+            if !clear_stop_reason_if_owned(&job, STOP_RANGE_REJECTED) {
+                break;
+            }
             if let Err(error) = fallback_to_stream(&job) {
                 fail_job(&job, error);
                 break;
             }
-            job.stop_reason.store(STOP_NONE, Ordering::SeqCst);
-            let (sender, receiver) = tokio::sync::watch::channel(false);
-            if let Ok(mut current) = job.cancellation.lock() {
-                *current = Some(sender);
-            }
-            cancellation = receiver;
             continue;
         }
         finish_transfer(&job);
@@ -1045,11 +1426,16 @@ fn run(
 }
 
 fn fail_job(job: &Live, error: String) {
-    if let Ok(mut data) = job.data.lock() {
-        data.status = "failed".into();
-        data.error = error;
+    let reason = claim_stop_reason(job, STOP_FAILURE);
+    if reason == STOP_FAILURE {
+        if let Ok(mut data) = job.data.lock() {
+            data.status = "failed".into();
+            data.error = describe_network_error(&error);
+            data.speed = 0.0;
+            data.stalled = false;
+            data.speed_tracker.reset();
+        }
     }
-    job.stop_reason.store(STOP_FAILURE, Ordering::SeqCst);
     if let Ok(sender) = job.cancellation.lock() {
         if let Some(sender) = sender.as_ref() {
             let _ = sender.send(true);
@@ -1063,6 +1449,8 @@ fn fallback_to_stream(job: &Live) -> Result<(), String> {
     data.chunks = make_chunks(data.total, 1);
     data.downloaded = 0;
     data.speed = 0.0;
+    data.stalled = false;
+    data.speed_tracker.reset();
     data.stream_eof = false;
     data.error.clear();
     drop(data);
@@ -1103,6 +1491,16 @@ fn finish_transfer(job: &Live) {
 }
 
 fn finish_run(job: &Arc<Live>) {
+    // Hold `control` across the final stop-reason decision. A stop arriving
+    // during teardown either wins before we read the reason, or waits on this
+    // lock and is applied by its own `request_stop` once `running` is false.
+    let Ok(mut control) = job.control.lock() else {
+        return;
+    };
+    if !control.running {
+        job.run_done.notify_all();
+        return;
+    }
     let reason = job.stop_reason.load(Ordering::SeqCst);
     if let Ok(_file_guard) = job.file_lock.lock() {
         let payload = job.directory.join("payload.part");
@@ -1113,6 +1511,8 @@ fn finish_run(job: &Arc<Live>) {
                 data.downloaded = 0;
                 data.stream_eof = false;
                 data.speed = 0.0;
+                data.stalled = false;
+                data.speed_tracker.reset();
                 data.status = "cancelled".into();
                 data.error.clear();
             }
@@ -1120,6 +1520,9 @@ fn finish_run(job: &Arc<Live>) {
             let _ = File::open(&payload).and_then(|file| file.sync_data());
         }
         if let Ok(mut data) = job.data.lock() {
+            data.speed = 0.0;
+            data.stalled = false;
+            data.speed_tracker.reset();
             if data.status == "downloading" {
                 data.status = match reason {
                     STOP_PAUSE => "paused",
@@ -1139,10 +1542,8 @@ fn finish_run(job: &Arc<Live>) {
     if let Ok(mut sender) = job.cancellation.lock() {
         *sender = None;
     }
-    if let Ok(mut control) = job.control.lock() {
-        control.running = false;
-        job.run_done.notify_all();
-    }
+    control.running = false;
+    job.run_done.notify_all();
 }
 
 fn request_stop(job: &Arc<Live>, reason: u8) {
@@ -1151,15 +1552,7 @@ fn request_stop(job: &Arc<Live>, reason: u8) {
             return;
         };
         if control.running {
-            let current = job.stop_reason.load(Ordering::SeqCst);
-            if current != STOP_CANCEL
-                && (current == STOP_NONE
-                    || reason == STOP_CANCEL
-                    || (current == STOP_RANGE_REJECTED
-                        && matches!(reason, STOP_PAUSE | STOP_SHUTDOWN)))
-            {
-                job.stop_reason.store(reason, Ordering::SeqCst);
-            }
+            claim_stop_reason(job, reason);
             if let Ok(sender) = job.cancellation.lock() {
                 if let Some(sender) = sender.as_ref() {
                     let _ = sender.send(true);
@@ -1171,11 +1564,27 @@ fn request_stop(job: &Arc<Live>, reason: u8) {
                     Err(_) => return,
                 }
             }
+            // Re-check the final reason after run_done: a higher-priority stop
+            // may have arrived while waiting. Never downgrade its outcome.
+            let final_reason = job.stop_reason.load(Ordering::SeqCst);
+            drop(control);
+            if stop_priority(final_reason) > stop_priority(reason) {
+                return;
+            }
+            if claim_stop_reason(job, reason) == reason {
+                apply_idle_stop(job, reason);
+            }
             return;
         }
     }
 
-    job.stop_reason.store(reason, Ordering::SeqCst);
+    if claim_stop_reason(job, reason) != reason {
+        return;
+    }
+    apply_idle_stop(job, reason);
+}
+
+fn apply_idle_stop(job: &Arc<Live>, reason: u8) {
     if let Ok(_file_guard) = job.file_lock.lock() {
         if reason == STOP_CANCEL {
             let _ = fs::remove_file(job.directory.join("payload.part"));
@@ -1189,6 +1598,9 @@ fn request_stop(job: &Arc<Live>, reason: u8) {
             match reason {
                 STOP_PAUSE if matches!(data.status.as_str(), "queued" | "downloading") => {
                     data.status = "paused".into();
+                    data.speed = 0.0;
+                    data.stalled = false;
+                    data.speed_tracker.reset();
                 }
                 STOP_CANCEL => {
                     data.status = "cancelled".into();
@@ -1196,10 +1608,15 @@ fn request_stop(job: &Arc<Live>, reason: u8) {
                     data.chunks = make_chunks(data.total, 1);
                     data.downloaded = 0;
                     data.speed = 0.0;
+                    data.stalled = false;
+                    data.speed_tracker.reset();
                     data.stream_eof = false;
                 }
                 STOP_SHUTDOWN if data.status == "downloading" => {
                     data.status = "interrupted".into();
+                    data.speed = 0.0;
+                    data.stalled = false;
+                    data.speed_tracker.reset();
                 }
                 _ => {}
             }
@@ -1208,11 +1625,15 @@ fn request_stop(job: &Arc<Live>, reason: u8) {
     }
 }
 
-fn run_pass(
+fn run_pass_with_spawner<F>(
     job: &Arc<Live>,
     client: Arc<Client>,
     cancellation: tokio::sync::watch::Receiver<bool>,
-) -> Result<bool, String> {
+    spawner: F,
+) -> Result<bool, String>
+where
+    F: Fn(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
+{
     let (workers, count) = job
         .data
         .lock()
@@ -1224,28 +1645,50 @@ fn run_pass(
     *job.active.lock().map_err(|e| e.to_string())? = vec![false; count];
     *job.can_split.lock().map_err(|e| e.to_string())? = vec![false; count];
     let queue = Arc::new(Mutex::new((0..count).collect::<VecDeque<_>>()));
-    let start = Instant::now();
     let mut handles = Vec::new();
-    for _ in 0..workers.min(count).clamp(1, 8) {
+    let mut spawn_error = None;
+    for index in 0..workers.min(count).clamp(1, 8) {
         let j = job.clone();
         let q = queue.clone();
         let c = client.clone();
         let cancel = cancellation.clone();
-        handles.push(thread::spawn(move || worker_loop(j, q, c, cancel)));
+        let task: Box<dyn FnOnce() + Send> = Box::new(move || worker_loop(j, q, c, cancel));
+        match spawner(index, task) {
+            Ok(handle) => handles.push(handle),
+            Err(error) => {
+                spawn_error = Some(format!("Could not start transfer worker: {error}"));
+                break;
+            }
+        }
+    }
+    if let Some(error) = spawn_error {
+        // Signal any already-created workers to exit, join them, then record
+        // failure through the single stop owner. Never panic or leave
+        // `control.running` set, which would hang JNI pause/cancel/shutdown.
+        if let Ok(sender) = job.cancellation.lock() {
+            if let Some(sender) = sender.as_ref() {
+                let _ = sender.send(true);
+            }
+        }
+        let reason = claim_stop_reason(job, STOP_FAILURE);
+        for handle in handles {
+            let _ = handle.join();
+        }
+        if reason == STOP_FAILURE {
+            if let Ok(mut data) = job.data.lock() {
+                data.status = "failed".into();
+                data.error = error.clone();
+                data.speed = 0.0;
+                data.stalled = false;
+                data.speed_tracker.reset();
+            }
+            let _ = save(job);
+        }
+        return Err(error);
     }
     for handle in handles {
         if handle.join().is_err() {
             fail_job(job, "Transfer worker terminated unexpectedly".into());
-        }
-    }
-    if let Ok(mut data) = job.data.lock() {
-        if start.elapsed().as_secs_f64() > 0.0 && data.downloaded > 0 {
-            let average = data.downloaded as f64 / start.elapsed().as_secs_f64();
-            data.speed = if data.speed == 0.0 {
-                average
-            } else {
-                0.75 * data.speed + 0.25 * average
-            };
         }
     }
     let range_rejected = job
@@ -1265,6 +1708,27 @@ fn run_pass(
         return Err(error);
     }
     Ok(false)
+}
+
+fn reset_stream_for_retry(job: &Arc<Live>, index: usize, total: &mut u64) -> Result<Chunk, String> {
+    let _file_guard = job.file_lock.lock().map_err(|e| e.to_string())?;
+    File::create(job.directory.join("payload.part"))
+        .and_then(|file| file.sync_all())
+        .map_err(|e| format!("reset partial file: {e}"))?;
+    let mut data = job.data.lock().map_err(|e| e.to_string())?;
+    data.chunks = make_chunks(data.total, 1);
+    data.downloaded = 0;
+    data.stream_eof = false;
+    data.speed = 0.0;
+    data.stalled = false;
+    data.speed_tracker.reset();
+    data.error.clear();
+    *total = data.total;
+    let chunk = data.chunks.get(index).cloned().ok_or("chunk disappeared")?;
+    drop(data);
+    drop(_file_guard);
+    save(job)?;
+    Ok(chunk)
 }
 
 fn worker_loop(
@@ -1295,7 +1759,7 @@ fn worker_loop(
             }
             thread::sleep(Duration::from_millis(20));
         };
-        let (url, chunk, total, ranges, validators) = match job.data.lock() {
+        let (url, chunk, mut total, ranges, validators) = match job.data.lock() {
             Ok(data) if ix < data.chunks.len() => (
                 data.url.clone(),
                 data.chunks[ix].clone(),
@@ -1305,18 +1769,15 @@ fn worker_loop(
             ),
             _ => return,
         };
-        if ranges && total > 0 && chunk.current > chunk.end {
-            if let Ok(mut active) = job.active.lock() {
-                if ix < active.len() {
-                    active[ix] = false;
-                }
-            }
-            continue;
-        }
-        let range = ranges && total > 0 && chunk.end >= chunk.start;
+        // Range stitching is safe only with pinned validators; otherwise the
+        // single full-body stream is restarted from byte zero on transient retry.
+        let range = ranges && total > 0 && validators.can_pin() && chunk.end >= chunk.start;
         let mut chunk = chunk;
-        let mut retries = 0;
+        let mut attempt = 0usize;
         let result = loop {
+            if *cancellation.borrow() || job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
+                break Err("__stopped__".into());
+            }
             let result = runtime().block_on(download_chunk(
                 &job,
                 &client,
@@ -1328,44 +1789,61 @@ fn worker_loop(
                 &validators,
                 cancellation.clone(),
             ));
+            attempt += 1;
             let retryable = result.as_ref().is_err_and(|error| {
-                range
-                    && validators.can_pin()
-                    && job.stop_reason.load(Ordering::SeqCst) == STOP_NONE
-                    && (error.starts_with("timeout:")
-                        || error.starts_with("connect:")
-                        || error.starts_with("network:"))
+                is_transient_error(error) && job.stop_reason.load(Ordering::SeqCst) == STOP_NONE
             });
-            if !retryable || retries >= MAX_RANGE_RETRIES {
+            if !retryable || attempt >= MAX_TRANSIENT_ATTEMPTS {
                 break result;
             }
-            retries += 1;
-            thread::sleep(Duration::from_millis(100 * retries as u64));
-            chunk = match job.data.lock() {
-                Ok(data) if ix < data.chunks.len() => data.chunks[ix].clone(),
-                _ => break Err("Transfer state became unavailable during retry".into()),
-            };
+            if range {
+                // Reload from persisted state so a tail stolen by another
+                // worker during the timeout/stall is respected.
+                chunk = match job.data.lock() {
+                    Ok(data) if ix < data.chunks.len() => data.chunks[ix].clone(),
+                    _ => break Err("Transfer state became unavailable during retry".into()),
+                };
+            } else if chunk.current > chunk.start {
+                // A fresh 200 response starts at byte 0; discard partial bytes
+                // before retrying a non-range stream to avoid corrupting output.
+                match reset_stream_for_retry(&job, ix, &mut total) {
+                    Ok(reset_chunk) => chunk = reset_chunk,
+                    Err(error) => break Err(error),
+                }
+            }
+            if let Err(stopped) = runtime().block_on(sleep_backoff(cancellation.clone(), attempt)) {
+                break Err(stopped);
+            }
         };
         if let Err(error) = result {
             if error == "__stopped__" {
                 return;
             }
-            if error == "__range_rejected__" {
-                job.stop_reason.store(STOP_RANGE_REJECTED, Ordering::SeqCst);
+            let winning = if error == "__range_rejected__" {
+                claim_stop_reason(&job, STOP_RANGE_REJECTED)
             } else {
-                job.stop_reason.store(STOP_FAILURE, Ordering::SeqCst);
-            }
-            if let Ok(sender) = job.cancellation.lock() {
-                if let Some(sender) = sender.as_ref() {
-                    let _ = sender.send(true);
+                claim_stop_reason(&job, STOP_FAILURE)
+            };
+            if error != "__range_rejected__" {
+                // Range rejection stops other workers via `stop_reason` alone,
+                // keeping the live watch token stable across fallback.
+                if let Ok(sender) = job.cancellation.lock() {
+                    if let Some(sender) = sender.as_ref() {
+                        let _ = sender.send(true);
+                    }
                 }
             }
             if let Ok(mut data) = job.data.lock() {
                 if error == "__range_rejected__" {
-                    data.error = error;
-                } else {
+                    if winning == STOP_RANGE_REJECTED {
+                        data.error = error;
+                    }
+                } else if winning == STOP_FAILURE {
                     data.status = "failed".into();
                     data.error = describe_network_error(&error);
+                    data.speed = 0.0;
+                    data.stalled = false;
+                    data.speed_tracker.reset();
                 }
             }
             let _ = save(&job);
@@ -1404,7 +1882,13 @@ fn response_changed(response: &reqwest::Response, expected: &Validators) -> bool
 }
 
 fn describe_network_error(error: &str) -> String {
-    if error.starts_with("timeout:") {
+    let error = error.strip_prefix("retryable:").unwrap_or(error);
+    if error == "timeout:body-idle" {
+        format!(
+            "The connection went quiet for {} seconds. Check the network and try again.",
+            BODY_IDLE_TIMEOUT.as_secs().max(1)
+        )
+    } else if error.starts_with("timeout:") {
         "Connection timed out. Check the network and try again.".into()
     } else if error.starts_with("dns:") {
         "DNS lookup failed. Check the URL and network connection.".into()
@@ -1446,6 +1930,10 @@ async fn download_chunk(
         _ = cancellation.changed() => return Err("__stopped__".into()),
         result = send => result.map_err(map_request_error)?,
     };
+    ensure_https_response(&response)?;
+    // Tail split eligibility is tied to this worker's lifetime: any timeout,
+    // transport error or cancellation restores `can_split[index]` on drop.
+    let _split_guard = range.then(|| SplitGuard::acquire(&job.can_split, index));
     if response.status().as_u16() == 412 || response_changed(&response, validators) {
         return Err("__resource_changed__".into());
     }
@@ -1461,7 +1949,8 @@ async fn download_chunk(
     if !is_explicit_html_download(response.url(), response.headers())
         && should_sniff_html(response.headers())
     {
-        initial_body_chunk = next_body_chunk(&mut response, &mut cancellation).await?;
+        initial_body_chunk =
+            next_body_chunk(&mut response, &mut cancellation, body_idle_timeout()).await?;
         if initial_body_chunk
             .as_deref()
             .is_some_and(body_looks_like_html)
@@ -1519,8 +2008,6 @@ async fn download_chunk(
         .open(path)
         .map_err(|e| format!("open partial file: {e}"))?;
     let mut since_checkpoint = 0u64;
-    let mut sample_bytes = 0u64;
-    let mut sample_at = Instant::now();
     let checkpoint_interval = if total > 0 {
         (chunk.end.saturating_sub(chunk.start).saturating_add(1) / 4).clamp(1, 1024 * 1024)
     } else {
@@ -1543,15 +2030,6 @@ async fn download_chunk(
             break;
         }
 
-        // Disable splitting while a read is outstanding. This keeps the bytes
-        // currently requested by this worker disjoint from a newly split tail.
-        if range {
-            if let Ok(mut split) = job.can_split.lock() {
-                if index < split.len() {
-                    split[index] = false;
-                }
-            }
-        }
         let remaining = if range || total > 0 {
             let end = if range { chunk.end } else { total - 1 };
             if chunk.current > end {
@@ -1565,7 +2043,8 @@ async fn download_chunk(
         if total > 0 && !range && remaining == 0 {
             // Probe one byte past the advertised end: extra payload is a bad
             // response, not a completed download.
-            let extra = next_body_chunk(&mut response, &mut cancellation).await?;
+            let extra =
+                next_body_chunk(&mut response, &mut cancellation, body_idle_timeout()).await?;
             if extra.is_some() {
                 return Err("Response exceeded the advertised file size".into());
             }
@@ -1573,7 +2052,7 @@ async fn download_chunk(
         }
         let bytes = match initial_body_chunk.take() {
             Some(bytes) => Some(bytes),
-            None => next_body_chunk(&mut response, &mut cancellation).await?,
+            None => next_body_chunk(&mut response, &mut cancellation, body_idle_timeout()).await?,
         };
         if *cancellation.borrow() || job.stop_reason.load(Ordering::SeqCst) != STOP_NONE {
             return Err("__stopped__".into());
@@ -1606,7 +2085,6 @@ async fn download_chunk(
             chunk.end = chunk.current.saturating_sub(1);
         }
         since_checkpoint = since_checkpoint.saturating_add(count as u64);
-        sample_bytes = sample_bytes.saturating_add(count as u64);
         let span = chunk.end.saturating_sub(chunk.start).saturating_add(1);
         let done = chunk.current.saturating_sub(chunk.start);
         if total > 0 {
@@ -1624,30 +2102,14 @@ async fn download_chunk(
                 .iter()
                 .map(|c| c.current.saturating_sub(c.start))
                 .sum();
-            let elapsed = sample_at.elapsed().as_secs_f64();
-            if elapsed > 0.0 {
-                let instant = sample_bytes as f64 / elapsed;
-                data.speed = if data.speed == 0.0 {
-                    instant
-                } else {
-                    0.75 * data.speed + 0.25 * instant
-                };
-            }
-        }
-        if range {
-            if let Ok(mut split) = job.can_split.lock() {
-                if index < split.len() {
-                    split[index] = true;
-                }
-            }
+            // Pass-local rate over a recent window; never lifetime bytes.
+            record_speed(&mut data, count as u64, Instant::now());
         }
         if since_checkpoint >= checkpoint_interval {
             file.sync_data()
                 .map_err(|e| format!("sync partial file: {e}"))?;
             save(job)?;
             since_checkpoint = 0;
-            sample_bytes = 0;
-            sample_at = Instant::now();
         }
         drop(file_guard);
     }
@@ -1673,11 +2135,19 @@ async fn download_chunk(
 async fn next_body_chunk(
     response: &mut reqwest::Response,
     cancellation: &mut tokio::sync::watch::Receiver<bool>,
+    idle_timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
+    if *cancellation.borrow() {
+        return Err("__stopped__".into());
+    }
     tokio::select! {
         biased;
         _ = cancellation.changed() => Err("__stopped__".into()),
-        result = response.chunk() => result.map(|chunk| chunk.map(|bytes| bytes.to_vec())).map_err(map_request_error),
+        result = tokio::time::timeout(idle_timeout, response.chunk()) => match result {
+            Ok(Ok(chunk)) => Ok(chunk.map(|bytes| bytes.to_vec())),
+            Ok(Err(error)) => Err(map_request_error(error)),
+            Err(_) => Err("timeout:body-idle".into()),
+        },
     }
 }
 
@@ -1763,7 +2233,16 @@ pub extern "system" fn Java_com_dm_app_NativeEngine_list<'a>(
         .lock()
         .map(|m| {
             m.values()
-                .filter_map(|j| j.data.lock().ok().map(|d| d.clone()))
+                .filter_map(|j| {
+                    let mut d = j.data.lock().ok()?.clone();
+                    if d.status == "downloading" {
+                        sample_speed(&mut d, Instant::now());
+                    } else {
+                        d.speed = 0.0;
+                        d.stalled = false;
+                    }
+                    Some(d)
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -1880,6 +2359,8 @@ mod tests {
                 etag: Some("\"v1\"".into()),
                 last_modified: None,
                 stream_eof: false,
+                stalled: false,
+                speed_tracker: SpeedTracker::default(),
             }),
             directory,
             stop_reason: AtomicU8::new(STOP_NONE),
@@ -1991,7 +2472,7 @@ mod tests {
 
     #[test]
     fn probe_distinguishes_invalid_urls_and_unsupported_protocols() {
-        let client = build_client(Duration::from_secs(2)).unwrap();
+        let client = build_http_test_client(Duration::from_secs(2)).unwrap();
         let invalid = runtime()
             .block_on(probe_with(&client, "not a URL"))
             .unwrap_err();
@@ -2071,7 +2552,7 @@ mod tests {
         let url = format!("http://{address}/file");
         let info = runtime()
             .block_on(probe_with(
-                &build_client(Duration::from_secs(2)).unwrap(),
+                &build_http_test_client(Duration::from_secs(2)).unwrap(),
                 &url,
             ))
             .unwrap();
@@ -2196,7 +2677,7 @@ mod tests {
         job.data.lock().unwrap().status = "downloading".into();
         run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(0, 1).remove(0),
             false,
@@ -2234,7 +2715,7 @@ mod tests {
         let job = test_live(directory.clone(), url.clone(), 0, false);
         let error = run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(0, 1).remove(0),
             false,
@@ -2255,7 +2736,7 @@ mod tests {
         let url = job.data.lock().unwrap().url.clone();
         let result = run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(4, 1).remove(0),
             true,
@@ -2278,7 +2759,7 @@ mod tests {
         let url = job.data.lock().unwrap().url.clone();
         run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(4, 1).remove(0),
             true,
@@ -2476,7 +2957,7 @@ mod tests {
         let url = job.data.lock().unwrap().url.clone();
         let result = run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(4, 1).remove(0),
             true,
@@ -2498,7 +2979,7 @@ mod tests {
         let url = job.data.lock().unwrap().url.clone();
         let result = run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(5, 1).remove(0),
             false,
@@ -2538,6 +3019,8 @@ mod tests {
             etag: Some("\"v1\"".into()),
             last_modified: None,
             stream_eof: false,
+            stalled: false,
+            speed_tracker: SpeedTracker::default(),
         };
         validate_saved_transfer(&mut transfer, &directory).unwrap();
         assert_eq!(transfer.status, "interrupted");
@@ -2613,6 +3096,8 @@ mod tests {
             etag: None,
             last_modified: None,
             stream_eof: true,
+            stalled: false,
+            speed_tracker: SpeedTracker::default(),
         };
 
         validate_saved_transfer(&mut transfer, &directory).unwrap();
@@ -2635,7 +3120,7 @@ mod tests {
         let url = job.data.lock().unwrap().url.clone();
         run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(0, 1).remove(0),
             false,
@@ -2661,7 +3146,7 @@ mod tests {
         job.data.lock().unwrap().status = "downloading".into();
         run_chunk(
             &job,
-            &build_client(Duration::from_secs(2)).unwrap(),
+            &build_http_test_client(Duration::from_secs(2)).unwrap(),
             &url,
             make_chunks(0, 1).remove(0),
             false,
@@ -2769,5 +3254,137 @@ mod tests {
         );
         assert_eq!(job.data.lock().unwrap().downloaded, 12);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    // ---- M12: regression tests for stall, stop ownership, spawn failure and JNI surface ----
+
+    fn serve_stalled_body() -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-11/12\r\n\
+                      Content-Length: 12\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabc",
+                );
+                let _ = stream.flush();
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
+        (format!("http://{address}/file"), server)
+    }
+
+    #[test]
+    fn stalled_body_read_hits_idle_timeout_and_restores_split_eligibility() {
+        let (url, server) = serve_stalled_body();
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(directory.clone(), url.clone(), 12, true);
+        job.can_split.lock().unwrap().push(true);
+        let client = build_http_test_client(Duration::from_secs(10)).unwrap();
+        let validators = Validators {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let started = Instant::now();
+        let result = run_chunk(
+            &job,
+            &client,
+            &url,
+            make_chunks(12, 1)[0].clone(),
+            true,
+            12,
+            &validators,
+        );
+        assert!(
+            result.is_err(),
+            "stalled body read must fail on idle timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "body idle timeout must fire well before the 24h client timeout"
+        );
+        assert!(
+            job.can_split.lock().unwrap()[0],
+            "SplitGuard must restore split eligibility after timeout"
+        );
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn stop_reason_single_owner_keeps_highest_priority_and_respects_resume() {
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(
+            directory.clone(),
+            "https://example.invalid/file".into(),
+            0,
+            false,
+        );
+        assert_eq!(claim_stop_reason(&job, STOP_FAILURE), STOP_FAILURE);
+        assert_eq!(claim_stop_reason(&job, STOP_RANGE_REJECTED), STOP_FAILURE);
+        assert_eq!(claim_stop_reason(&job, STOP_PAUSE), STOP_PAUSE);
+        assert_eq!(claim_stop_reason(&job, STOP_CANCEL), STOP_CANCEL);
+        assert_eq!(claim_stop_reason(&job, STOP_SHUTDOWN), STOP_CANCEL);
+        assert!(
+            !reset_stop_reason_for_run(&job, true),
+            "CANCEL is never discarded"
+        );
+        job.stop_reason.store(STOP_PAUSE, Ordering::SeqCst);
+        assert!(
+            reset_stop_reason_for_run(&job, true),
+            "explicit RESUME clears PAUSE"
+        );
+        assert_eq!(job.stop_reason.load(Ordering::SeqCst), STOP_NONE);
+        job.stop_reason.store(STOP_PAUSE, Ordering::SeqCst);
+        assert!(
+            !reset_stop_reason_for_run(&job, false),
+            "START preserves a pre-claimed PAUSE"
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn spawn_failure_fails_job_and_releases_run_control() {
+        let _ = ROOT.set(std::env::temp_dir().join(format!("xdm-root-{}", uuid::Uuid::new_v4())));
+        let directory = std::env::temp_dir().join(format!("xdm-test-{}", uuid::Uuid::new_v4()));
+        let job = test_live(
+            directory.clone(),
+            "http://127.0.0.1:1/file".into(),
+            12,
+            true,
+        );
+        {
+            let mut control = job.control.lock().unwrap();
+            control.running = true;
+        }
+        let (_sender, receiver) = tokio::sync::watch::channel(false);
+        run_with_spawner(job.clone(), receiver, false, |_, _| {
+            Err(std::io::Error::other("thread spawn failed"))
+        });
+        assert_eq!(job.data.lock().unwrap().status, "failed");
+        assert!(job.data.lock().unwrap().error.contains("spawn failed"));
+        assert!(!job.control.lock().unwrap().running);
+        assert_eq!(job.stop_reason.load(Ordering::SeqCst), STOP_FAILURE);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn all_kotlin_jni_exports_remain_present() {
+        let source = include_str!("lib.rs");
+        for symbol in [
+            "Java_com_dm_app_NativeEngine_init",
+            "Java_com_dm_app_NativeEngine_probe",
+            "Java_com_dm_app_NativeEngine_create",
+            "Java_com_dm_app_NativeEngine_start",
+            "Java_com_dm_app_NativeEngine_pause",
+            "Java_com_dm_app_NativeEngine_resume",
+            "Java_com_dm_app_NativeEngine_cancel",
+            "Java_com_dm_app_NativeEngine_list",
+            "Java_com_dm_app_NativeEngine_shutdown",
+            "Java_com_dm_app_NativeEngine_clearFinished",
+        ] {
+            assert!(source.contains(symbol), "missing JNI export {symbol}");
+        }
     }
 }

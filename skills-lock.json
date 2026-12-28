@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "council": {
+      "commit": "438b7e8ca23545045cc7a972eeedfd00154d208d",
+      "computedHash": "81cb595c5e2ca7aa922c16db92908b1d1f7134c163dddd3ee394d0b48f0f5d9c",
+      "skillPath": "skills/council/SKILL.md",
+      "source": "xhighhongo41/agent-skills",
+      "sourceType": "github"
+    },
+    "opencode-ensemble": {
+      "commit": "5e21e03c9f25f00b1ce6bdfb40414132f410ac1f",
+      "computedHash": "f8b43cd5fb7614b836af47dcdfaeabfe7acb6ba062b2ae9195d79ec24e62ff0d",
+      "skillPath": ".agents/skills/opencode-ensemble/SKILL.md",
+      "source": "hueyexe/opencode-ensemble",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

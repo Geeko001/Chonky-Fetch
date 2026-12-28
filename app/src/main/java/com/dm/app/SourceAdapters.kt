@@ -23,7 +23,7 @@ private class PageOnlyAdapter(
         if (!matches) return null
         return SourceDecision.UnsupportedPage(
             source,
-            "$source page URLs are not direct media files. xDM has no authorized $source media resolver in this build; use a direct file URL you are allowed to download.",
+            "That's a $source page, not a direct file. Chonku doesn't pull from $source; paste a direct https:// file link instead.",
         )
     }
 }
@@ -34,6 +34,11 @@ object SourceAdapterRegistry {
         PageOnlyAdapter("Facebook", setOf("facebook.com", "fb.watch")),
         PageOnlyAdapter("Instagram", setOf("instagram.com")),
         PageOnlyAdapter("X", setOf("x.com", "twitter.com")),
+        PageOnlyAdapter("Netflix", setOf("netflix.com")),
+        PageOnlyAdapter("TikTok", setOf("tiktok.com")),
+        PageOnlyAdapter("Vimeo", setOf("vimeo.com")),
+        PageOnlyAdapter("Twitch", setOf("twitch.tv")),
+        PageOnlyAdapter("Spotify", setOf("spotify.com", "open.spotify.com")),
     )
 
     fun resolve(input: String): SourceDecision {
@@ -41,12 +46,12 @@ object SourceAdapterRegistry {
         val uri = try {
             URI(url)
         } catch (_: Exception) {
-            return SourceDecision.InvalidUrl("Enter a valid HTTP or HTTPS URL.")
+            return SourceDecision.InvalidUrl("Enter a valid https:// link.")
         }
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
         val host = uri.host?.lowercase(Locale.ROOT)
-        if (scheme !in setOf("http", "https") || host.isNullOrBlank()) {
-            return SourceDecision.InvalidUrl("Enter a valid HTTP or HTTPS URL with a hostname.")
+        if (scheme != "https" || host.isNullOrBlank()) {
+            return SourceDecision.InvalidUrl("Chonku only fetches https:// links with a hostname.")
         }
         adapters.forEach { adapter ->
             adapter.resolve(url, uri, host)?.let { return it }
