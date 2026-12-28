@@ -39,7 +39,7 @@ object PendingTransfers {
         val arr = JSONArray(raw)
         (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
-            o.optString("url") to o.optString("name")
+            o.safeString("url") to o.safeString("name")
         }
     } catch (_: Exception) {
         emptyList()

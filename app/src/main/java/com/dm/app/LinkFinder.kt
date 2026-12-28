@@ -148,9 +148,9 @@ object LinkFinder {
         val result = org.json.JSONObject(NativeEngine.probe(link.url))
         if (!result.optBoolean("ok")) link
         else {
-            val mime = normalizeContentType(result.optString("content_type"))
+            val mime = normalizeContentType(result.safeString("content_type"))
             val size = result.optLong("size", -1L)
-            val decision = chooseDownloadName(link.name, result.optString("filename"), link.name, mime)
+            val decision = chooseDownloadName(link.name, result.safeString("filename"), link.name, mime)
             link.copy(
                 name = decision.name,
                 typeLabel = decision.typeLabel,

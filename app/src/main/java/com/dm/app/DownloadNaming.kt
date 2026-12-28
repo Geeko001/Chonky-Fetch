@@ -1,5 +1,18 @@
 package com.dm.app
 
+import org.json.JSONObject
+
+/** org.json.optString turns a JSON null into the literal "null"; never leak that into UI or filenames. */
+fun safeJsonText(value: Any?, fallback: String = ""): String {
+    val text = value?.toString() ?: return fallback
+    return if (text.equals("null", ignoreCase = true) || text.isBlank()) fallback else text
+}
+
+fun JSONObject.safeString(key: String, fallback: String = ""): String = safeJsonText(opt(key), fallback)
+
+fun hasLockedExtension(rawContentType: String?): Boolean =
+    knownExtensions[normalizeContentType(rawContentType)] != null
+
 private val knownExtensions = mapOf(
     "image/png" to ".png",
     "image/jpeg" to ".jpg",
@@ -81,15 +94,15 @@ fun chooseDownloadName(
 ): DownloadNameDecision {
     val mime = normalizeContentType(rawContentType)
     val expectedExtension = knownExtensions[mime]
-    val requested = requestedName.trim()
-    val server = serverName.trim()
-    val fallback = fallbackName.trim().ifBlank { "download" }
+    val requested = safeJsonText(requestedName.trim())
+    val server = safeJsonText(serverName.trim())
+    val fallback = safeJsonText(fallbackName.trim(), "chonky-download")
     val baseName = requested.ifBlank { server.ifBlank { fallback } }
     val originalExtension = extensionOf(baseName)
     val finalName = if (expectedExtension != null) {
         replaceExtension(baseName, expectedExtension)
     } else {
-        baseName.trimEnd('.').ifBlank { "download" }
+        baseName.trimEnd('.').ifBlank { "chonky-download" }
     }
     val warning = if (expectedExtension != null && originalExtension != null && !originalExtension.equals(expectedExtension, true)) {
         if (requested.isNotBlank()) {

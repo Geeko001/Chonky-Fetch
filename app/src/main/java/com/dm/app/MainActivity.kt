@@ -96,13 +96,13 @@ private fun parseDownloads(context: Context, stalledIds: Set<String>): List<Down
         val ca = x.optJSONArray("chunks") ?: JSONArray()
         DownloadUi(
             id = id,
-            name = x.optString("name"),
-            url = x.optString("url"),
+            name = x.safeString("name", "chonky-download"),
+            url = x.safeString("url"),
             total = x.optLong("total"),
             downloaded = x.optLong("downloaded"),
             speed = x.optDouble("speed"),
-            status = x.optString("status"),
-            error = x.optString("error"),
+            status = x.safeString("status", "queued"),
+            error = x.safeString("error"),
             chunks = (0 until ca.length()).map { k ->
                 val c = ca.getJSONObject(k)
                 val cp = c.optJSONArray("checkpoints") ?: JSONArray()
@@ -189,8 +189,11 @@ class MainActivity : ComponentActivity() {
                     .putString("location_display_name", label)
                     .apply()
                 getSharedPreferences("events", MODE_PRIVATE).edit().remove("need_location_repick").apply()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 prefs.edit().putBoolean("location_asked", true).putString("location_mode", "default").apply()
+                getSharedPreferences("events", MODE_PRIVATE).edit()
+                    .putString("error", "Could not use that folder (${e.message ?: "unknown reason"}). Saved to Downloads instead.")
+                    .apply()
             }
         } else {
             prefs.edit().putBoolean("location_asked", true).apply()
@@ -221,7 +224,11 @@ class MainActivity : ComponentActivity() {
                         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
                     }
                 }
-            } catch (_: Exception) { }
+            } catch (e: Exception) {
+                getSharedPreferences("events", 0).edit()
+                    .putString("error", "Chonku could not prepare the transfer engine: ${e.message ?: "unknown reason"}")
+                    .apply()
+            }
         }
         setContent {
             val appPrefs = remember { getSharedPreferences("prefs", 0) }
@@ -404,6 +411,8 @@ private fun AppUi(
     var showClearDialog by remember { mutableStateOf(false) }
     var deleteFilesWithHistory by remember { mutableStateOf(false) }
     var undoSnapshot by remember { mutableStateOf<Map<String, String?>?>(null) }
+    var pendingStart by remember { mutableStateOf<DownloadUi?>(null) }
+    var pendingStartAt by remember { mutableLongStateOf(0L) }
     val lastDownloaded = remember { mutableMapOf<String, Long>() }
     val lastChangeAt = remember { mutableMapOf<String, Long>() }
 
@@ -449,6 +458,9 @@ private fun AppUi(
             }
             meteredNotice = events.getString("metered_waiting", "").orEmpty()
             eventError = events.getString("error", "").orEmpty()
+            if (pendingStart != null && (items.isNotEmpty() || eventError.isNotBlank() || now - pendingStartAt > 15_000L)) {
+                pendingStart = null
+            }
             delay(1000)
         }
     }
@@ -495,6 +507,36 @@ private fun AppUi(
         showLocationPopup = false
     }
 
+    /** Show a card immediately and surface any start failure instead of failing silently. */
+    fun startFetch(targetUrl: String, targetName: String, knownSize: Long = 0L) {
+        val cleanName = safeJsonText(targetName.trim(), "chonky-download")
+        pendingStart = DownloadUi(
+            id = "pending_${System.currentTimeMillis()}",
+            name = cleanName,
+            url = targetUrl,
+            total = knownSize,
+            downloaded = 0L,
+            speed = 0.0,
+            status = "queued",
+            error = "",
+            chunks = emptyList(),
+            published = false,
+            publicationError = "",
+        )
+        pendingStartAt = System.currentTimeMillis()
+        eventError = ""
+        hint = ""
+        events.edit().remove("error").remove("fetch_started").apply()
+        try {
+            ctx.service("ADD", u = targetUrl, n = cleanName)
+        } catch (e: Exception) {
+            pendingStart = null
+            val message = "Could not start this download: ${e.message ?: "unknown reason"}"
+            events.edit().putString("error", message).apply()
+            hint = message
+        }
+    }
+
     suspend fun probeLink() {
         val requested = url.trim()
         if (requested.isBlank()) { probeOk = false; invalidMessage = "Paste a direct file link"; return }
@@ -508,16 +550,16 @@ private fun AppUi(
                 }
                 if (url.trim() != requested) { probeBusy = false; return }
                 if (result.optBoolean("ok")) {
-                    val mime = result.optString("content_type").ifBlank { "application/octet-stream" }
-                    val serverName = result.optString("filename")
-                    val finalUrl = result.optString("final_url", source.url)
-                    val fallback = Uri.parse(finalUrl).lastPathSegment?.takeIf { it.isNotBlank() } ?: "download"
+                    val mime = result.safeString("content_type", "application/octet-stream")
+                    val serverName = result.safeString("filename")
+                    val finalUrl = result.safeString("final_url", source.url)
+                    val fallback = Uri.parse(finalUrl).lastPathSegment?.takeIf { it.isNotBlank() } ?: "chonky-download"
                     val decision = chooseDownloadName(filename, serverName, fallback, mime)
                     probedMime = mime; probedServerName = serverName; filename = decision.name
                     nameNote = decision.warning.orEmpty(); probeTypeLabel = decision.typeLabel
                     probeSize = result.optLong("size"); probeRanges = result.optBoolean("ranges"); probeOk = true
                 } else {
-                    hint = result.optString("error").ifBlank { "Link check failed" }
+                    hint = result.safeString("error", "Link check failed")
                 }
             }
             is SourceDecision.UnsupportedPage -> {
@@ -569,7 +611,7 @@ private fun AppUi(
     Scaffold(
         containerColor = canvas,
         floatingActionButton = {
-            if (screen == "Downloads" || screen == "Settings") {
+            if (screen == "Downloads") {
                 FloatingActionButton(onClick = { openAdd() }, containerColor = Tangerine, contentColor = Color.White) {
                     Icon(Icons.Default.Add, "Fetch a file")
                 }
@@ -593,7 +635,7 @@ private fun AppUi(
                 "Onboarding" -> OnboardingScreen(animationsEnabled = animationsEnabled, onContinue = { finishOnboarding() })
                 "Downloads" -> {
                     Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Image(painterResource(R.drawable.logo_lockup), "ChonkyFetch", modifier = Modifier.height(44.dp).weight(1f), contentScale = ContentScale.Fit, alignment = Alignment.CenterStart)
+                        Image(painterResource(if (canvas == DarkCanvas) R.drawable.logo_lockup_dark else R.drawable.logo_lockup), "ChonkyFetch", modifier = Modifier.height(44.dp).weight(1f), contentScale = ContentScale.Fit, alignment = Alignment.CenterStart)
                         IconButton(onClick = { screen = "Settings" }) { Icon(Icons.Default.Settings, "Settings", tint = Muted) }
                     }
                     Box(Modifier.fillMaxWidth()) {
@@ -643,18 +685,24 @@ private fun AppUi(
                             IconButton(onClick = { events.edit().remove("error").apply(); eventError = "" }) { Icon(Icons.Default.Close, "Dismiss", tint = Red) }
                         }
                     }
-                    val active = items.filter { it.status in setOf("downloading", "queued", "paused", "interrupted", "failed") || (it.status == "completed" && !it.published) }
+                    val waitingCard = pendingStart
+                    val active = (if (waitingCard != null) listOf(waitingCard) else emptyList()) +
+                        items.filter { it.status in setOf("downloading", "queued", "paused", "interrupted", "failed") || (it.status == "completed" && !it.published) }
                     val completed = items.filter { it.status == "completed" && it.published }
-                    if (items.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    if (active.isEmpty() && completed.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Image(painterResource(R.drawable.paw_mark), "Chonku paw", modifier = Modifier.size(56.dp), contentScale = ContentScale.Fit)
+                            Spacer(Modifier.height(8.dp))
                             ChonkuStateArt("empty", isProbing = false, pausedByLimit = false, verifiedDone = false, reducedMotion = reducedMotion, size = 180.dp)
                             Spacer(Modifier.height(14.dp))
-                            Text("No downloads yet. Chonku is napping.", color = MaterialTheme.colorScheme.onSurface, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                            Text("No downloads yet", color = MaterialTheme.colorScheme.onSurface, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(6.dp))
+                            Text("Tap + and paste a direct file link. Chonku will fetch it for you.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                             Spacer(Modifier.height(16.dp))
                             Button(onClick = { openAdd("") }, shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Fetch your first file", color = Color.White) }
                         }
                     } else LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(top = 14.dp, bottom = 18.dp)) {
-                        if (active.isNotEmpty()) { item { SectionHeading("Active", textColor) }; items(active, key = { it.id }) { d -> DownloadCard(d, textColor, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> ctx.service(a, id) }) } }
+                        if (active.isNotEmpty()) { item { SectionHeading("Active", textColor) }; items(active, key = { it.id }) { d -> DownloadCard(d, textColor, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> if (waitingCard != null && d.id == waitingCard.id) { events.edit().putString("error", "Starting your download. Try again in a moment.").apply() } else ctx.service(a, id) }) } }
                         if (completed.isNotEmpty()) { item { SectionHeading("Completed", textColor) }; items(completed, key = { it.id }) { d -> DownloadCard(d, textColor, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> ctx.service(a, id) }) } }
                     }
                 }
@@ -696,7 +744,7 @@ private fun AppUi(
                                     prefs.edit().putBoolean("notifications_enabled", it).apply()
                                     showNotificationBanner = false
                                     if (it) ctx.requestOnboardingPermission()
-                                })
+                                }, colors = brandSwitchColors())
                             }
                         }
                         Spacer(Modifier.height(12.dp))
@@ -731,7 +779,7 @@ private fun AppUi(
                                     Text("Resumable downloads", fontWeight = FontWeight.SemiBold)
                                     Text("Keep finished pieces so Chonku can pick up where it left off.", color = Muted, fontSize = 13.sp)
                                 }
-                                Switch(resumable, { resumable = it; prefs.edit().putBoolean("resumable", it).apply() })
+                                Switch(resumable, { resumable = it; prefs.edit().putBoolean("resumable", it).apply() }, colors = brandSwitchColors())
                             }
                         }
                         Spacer(Modifier.height(12.dp))
@@ -741,7 +789,7 @@ private fun AppUi(
                                     Text("Wi-Fi only", fontWeight = FontWeight.SemiBold)
                                     Text("Don't use mobile data to automatically pick up a paused download.", color = Muted, fontSize = 13.sp)
                                 }
-                                Switch(wifiOnly, { wifiOnly = it; prefs.edit().putBoolean("wifi_only", it).apply() })
+                                Switch(wifiOnly, { wifiOnly = it; prefs.edit().putBoolean("wifi_only", it).apply() }, colors = brandSwitchColors())
                             }
                         }
                         Spacer(Modifier.height(12.dp))
@@ -892,7 +940,7 @@ private fun AppUi(
                             val chosen = scan.files.filter { it.url in selectedPageUrls }
                             if (chosen.isNotEmpty()) {
                                 beginDownload {
-                                    chosen.forEach { ctx.service("ADD", u = it.url, n = it.name) }
+                                    chosen.forEach { startFetch(it.url, it.name, it.size) }
                                 }
                                 showAddSheet = false; pageScan = null; url = ""; pasteLink = ""
                                 selectedPageUrls = emptySet()
@@ -923,7 +971,7 @@ private fun AppUi(
             if (probeOk) {
                 SettingCard { Text("${probeTypeLabel}  ·  ${bytes(probeSize)}  ·  ${if (probeRanges) "Resumes when the server allows it" else "One stream, no pause"}", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Medium) }
                 Spacer(Modifier.height(12.dp))
-                OutlinedTextField(value = filename, onValueChange = { value -> if (probedMime.isBlank()) { filename = value } else { val decision = chooseDownloadName(value, probedServerName, "download", probedMime); filename = decision.name; nameNote = decision.warning.orEmpty() } }, modifier = Modifier.fillMaxWidth(), label = { Text("File name (extension locked to detected type)") }, singleLine = true)
+                OutlinedTextField(value = filename, onValueChange = { value -> if (!hasLockedExtension(probedMime)) { filename = value } else { val decision = chooseDownloadName(value, probedServerName, "chonky-download", probedMime); filename = decision.name; nameNote = decision.warning.orEmpty() } }, modifier = Modifier.fillMaxWidth(), label = { Text(if (hasLockedExtension(probedMime)) "File name (extension locked to detected type)" else "File name (edit if you like)") }, singleLine = true)
                 if (nameNote.isNotBlank()) Text(nameNote, color = TangerineInk, fontSize = 12.sp, modifier = Modifier.padding(top = 5.dp))
                 Text("Connections: ${prefs.getInt("workers", 4)}", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp, bottom = 12.dp))
             }
@@ -935,7 +983,7 @@ private fun AppUi(
                             val targetUrl = source.url
                             val targetName = filename
                             beginDownload {
-                                ctx.service("ADD", u = targetUrl, n = targetName)
+                                startFetch(targetUrl, targetName, probeSize)
                             }
                             showAddSheet = false; screen = "Downloads"; url = ""; filename = ""; pasteLink = ""; hint = ""
                             nameNote = ""; probedMime = ""; probedServerName = ""; probeTypeLabel = ""; probeOk = false; probeSize = 0L; probeRanges = false
@@ -1200,6 +1248,14 @@ private fun OnboardingScreen(animationsEnabled: Boolean, onContinue: () -> Unit)
         }
     }
 }
+
+@Composable
+private fun brandSwitchColors() = SwitchDefaults.colors(
+    checkedThumbColor = Cream,
+    checkedTrackColor = Tangerine,
+    uncheckedThumbColor = Color(0xFFF2E7DA),
+    uncheckedTrackColor = Color(0xFF6E6259),
+)
 
 @Composable
 private fun SettingCard(content: @Composable ColumnScope.() -> Unit) {

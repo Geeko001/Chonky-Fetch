@@ -95,8 +95,7 @@ class DownloadService : Service() {
                 val id = intent.getStringExtra("id").orEmpty()
                 retryPublication(id)
                 PendingTransfers.clearPausedByLimit(this, id)
-                if (canAutoResume()) NativeEngine.resume(id)
-                else setEvent("metered_waiting", "Waiting for Wi-Fi before resuming on metered data.")
+                NativeEngine.resume(id)
             }
             "PUBLISH_RETRY" -> runCommand {
                 val id = intent.getStringExtra("id").orEmpty()
@@ -192,32 +191,42 @@ class DownloadService : Service() {
             val available = StatFs(filesDir.absolutePath).availableBytes
             val probe = JSONObject(NativeEngine.probe(direct.url))
             val size = probe.optLong("size")
-            if (!probe.optBoolean("ok")) setEvent("error", probe.optString("error"))
-            else if (size > 0 && available < size + 16L * 1024 * 1024) {
+            if (!probe.optBoolean("ok")) {
+                setEvent("error", probe.safeString("error", "Chonku could not check that link."))
+            } else if (size > 0 && available < size + 16L * 1024 * 1024) {
                 setEvent("error", "Not enough free space on your phone for this file.")
             } else {
-                val finalUrl = probe.optString("final_url", direct.url)
+                val finalUrl = probe.safeString("final_url", direct.url)
                 if (!finalUrl.startsWith("https://", ignoreCase = true)) {
                     setEvent("error", "That link redirected to an insecure address. Chonku only fetches https:// files.")
                     return
                 }
-                val fallbackName = Uri.parse(finalUrl).lastPathSegment?.takeIf { it.isNotBlank() } ?: "download"
+                val fallbackName = Uri.parse(finalUrl).lastPathSegment?.takeIf { it.isNotBlank() } ?: "chonky-download"
                 val naming = chooseDownloadName(
                     name,
-                    probe.optString("filename"),
+                    probe.safeString("filename"),
                     fallbackName,
-                    probe.optString("content_type"),
+                    probe.safeString("content_type"),
                 )
                 val resolvedName = safeDisplayName(naming.name)
                 val created = JSONObject(NativeEngine.create(direct.url, resolvedName, settings.getInt("workers", 4), settings.getBoolean("resumable", true)))
                 if (created.optBoolean("ok")) {
-                    val id = created.getString("id")
+                    val id = created.safeString("id")
+                    if (id.isBlank()) {
+                        setEvent("error", "The transfer engine did not return a download id. Try again.")
+                        return
+                    }
                     getSharedPreferences("published", MODE_PRIVATE).edit()
                         .putLong("started_at_$id", System.currentTimeMillis())
                         .putString("name_$id", resolvedName)
                         .apply()
-                    NativeEngine.start(id)
-                } else setEvent("error", created.optString("error"))
+                    val started = NativeEngine.start(id)
+                    if (started != "ok") {
+                        setEvent("error", "Chonku could not start $resolvedName. Tap Retry or try again.")
+                    } else {
+                        setEvent("fetch_started", resolvedName)
+                    }
+                } else setEvent("error", created.safeString("error", "Chonku could not create that transfer."))
             }
         } catch (e: Exception) {
             setEvent("error", e.message ?: "Could not start this download.")
@@ -361,7 +370,9 @@ class DownloadService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            setEvent("error", e.message ?: "Chonku hit a problem reading transfer state.")
+        }
     }
 
     private fun hasPublicationRetry(): Boolean = getSharedPreferences("published", MODE_PRIVATE)
@@ -415,7 +426,7 @@ class DownloadService : Service() {
         val expectedSize = if (knownTotal > 0L) knownTotal else item.optLong("downloaded", -1L)
         val sourceSize = source.length()
         if (expectedSize >= 0 && sourceSize != expectedSize) throw IOException("Completed file size does not match transfer size")
-        val displayName = safeDisplayName(item.optString("name", "download"))
+        val displayName = safeDisplayName(item.safeString("name", "chonky-download"))
         val storedType = normalizeContentType(item.optString("content_type"))
         val mimeType = if (isGenericContentType(storedType)) {
             URLConnection.guessContentTypeFromName(displayName) ?: "application/octet-stream"
