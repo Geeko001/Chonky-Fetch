@@ -15,6 +15,7 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.infiniteRepeatable
@@ -40,6 +41,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.append
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.input.KeyboardType
@@ -604,7 +607,7 @@ private fun AppUi(
                                 BasicTextField(value = pasteLink, onValueChange = { pasteLink = it }, singleLine = true, textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface), modifier = Modifier.fillMaxWidth())
                             }
                             Spacer(Modifier.width(8.dp))
-                            Button(onClick = { openAdd(pasteLink) }, shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp), contentColor = Color.White) { Text("Fetch", color = Color.White) }
+                            Button(onClick = { openAdd(pasteLink) }, shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Fetch", color = Color.White) }
                         }
                     }
                     Spacer(Modifier.height(10.dp))
@@ -613,7 +616,7 @@ private fun AppUi(
                             Text("Your file is safely in Downloads", fontWeight = FontWeight.SemiBold)
                             Text("Want a note when Chonku finishes the next one?", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 3.dp))
                             Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { showNotificationBanner = false; ctx.requestOnboardingPermission() }, contentColor = Color.White) { Text("Allow notifications", color = Color.White) }
+                                Button(onClick = { showNotificationBanner = false; ctx.requestOnboardingPermission() }, colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Allow notifications", color = Color.White) }
                                 TextButton(onClick = { showNotificationBanner = false }) { Text("Not now", color = Muted) }
                             }
                         }
@@ -649,7 +652,7 @@ private fun AppUi(
                             Spacer(Modifier.height(14.dp))
                             Text("No downloads yet. Chonku is napping.", color = MaterialTheme.colorScheme.onSurface, fontSize = 17.sp, fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(16.dp))
-                            Button(onClick = { openAdd("") }, shape = RoundedCornerShape(16.dp), contentColor = Color.White) { Text("Fetch your first file", color = Color.White) }
+                            Button(onClick = { openAdd("") }, shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Fetch your first file", color = Color.White) }
                         }
                     } else LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(top = 14.dp, bottom = 18.dp)) {
                         if (active.isNotEmpty()) { item { SectionHeading("Active", textColor) }; items(active, key = { it.id }) { d -> DownloadCard(d, textColor, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> ctx.service(a, id) }) } }
@@ -899,7 +902,7 @@ private fun AppUi(
                         enabled = selectedPageUrls.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                         shape = RoundedCornerShape(14.dp),
-                        contentColor = Color.White,
+                        colors = ButtonDefaults.buttonColors(contentColor = Color.White),
                     ) {
                         Text("Download (${selectedPageUrls.size})", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
@@ -944,7 +947,7 @@ private fun AppUi(
                 enabled = probeOk && !probeBusy,
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(18.dp),
-                contentColor = Color.White,
+                colors = ButtonDefaults.buttonColors(contentColor = Color.White),
             ) { Text("Fetch it", color = Color.White, fontWeight = FontWeight.SemiBold) }
         }
     }
@@ -1035,7 +1038,7 @@ private fun LocationChoiceDialog(onDefault: () -> Unit, onChoose: () -> Unit, on
                     Text("Use default", fontWeight = FontWeight.SemiBold)
                     Text("Plain Downloads folder — Chonku decides.", color = Muted, fontSize = 12.sp)
                     Spacer(Modifier.height(6.dp))
-                    Button(onClick = onDefault, modifier = Modifier.fillMaxWidth(), contentColor = Color.White) { Text("Use default", color = Color.White) }
+                    Button(onClick = onDefault, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Use default", color = Color.White) }
                 }
                 Spacer(Modifier.height(10.dp))
                 SettingCard {
@@ -1181,7 +1184,7 @@ private fun OnboardingScreen(animationsEnabled: Boolean, onContinue: () -> Unit)
         Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Box(Modifier.fillMaxWidth().height(250.dp), contentAlignment = Alignment.Center) {
                 val transition = rememberInfiniteTransition(label = "Chonku breathing")
-                val breathing = if (reducedMotion) 1f else transition.animateFloat(1f, 1.03f, infiniteRepeatable(tween(800, easing = LinearEasing), RepeatMode.Reverse), label = "breathing").value
+                val breathing = if (reducedMotion) 1f else transition.animateFloat(1f, 1.03f, infiniteRepeatable(tween<Float>(800, easing = LinearEasing), RepeatMode.Reverse), label = "breathing").value
                 Image(painterResource(R.drawable.chonku_happy), "Happy Chonku", modifier = Modifier.size(200.dp).graphicsLayer { scaleX = breathing; scaleY = breathing }, contentScale = ContentScale.Fit)
             }
             Spacer(Modifier.height(14.dp))
@@ -1192,7 +1195,7 @@ private fun OnboardingScreen(animationsEnabled: Boolean, onContinue: () -> Unit)
                 modifier = Modifier.padding(top = 9.dp, bottom = 22.dp),
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
-            Button(onClick = onContinue, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(18.dp), contentColor = Color.White) {
+            Button(onClick = onContinue, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(18.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) {
                 Text("Let's go", color = Color.White, fontWeight = FontWeight.SemiBold)
             }
         }
@@ -1300,7 +1303,7 @@ private fun DetailsScreen(
             "interrupted", "failed" -> {
                 ChonkuStateArt(d.status, isProbing = false, pausedByLimit = false, verifiedDone = false, reducedMotion = reducedMotion)
                 Text(d.error.ifBlank { plainStatus(d.status) }, color = Red, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
-                Button(onClick = onPauseResume, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(18.dp), contentColor = Color.White) { Text("Resume", color = Color.White) }
+                Button(onClick = onPauseResume, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(18.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Resume", color = Color.White) }
             }
             "completed" -> {
                 ChonkuStateArt("completed", isProbing = false, pausedByLimit = false, verifiedDone = d.published, reducedMotion = reducedMotion)
@@ -1347,7 +1350,7 @@ private fun DetailsScreen(
                 TextButton(onClick = onRetryPublication) { Text("Retry publication", color = TangerineInk) }
             }
             if (publishedUri != null && d.published) Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = { onOpen(publishedUri) }, modifier = Modifier.weight(1f), contentColor = Color.White) { Text("Open", color = Color.White) }
+                Button(onClick = { onOpen(publishedUri) }, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Open", color = Color.White) }
                 OutlinedButton(onClick = { onShare(publishedUri) }, modifier = Modifier.weight(1f)) { Text("Share") }
             } else if (!d.published) {
                 Text("File is still being saved to Downloads.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
