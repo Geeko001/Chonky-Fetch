@@ -39,6 +39,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.Text
 
 /** Breathing belly frames driven by transfer progress; isolated so only this box recomposes per frame. */
@@ -286,7 +287,7 @@ fun CompletionRing(progress: Float, done: Boolean, reducedMotion: Boolean, size:
             visible = done,
             enter = if (reducedMotion) fadeIn() else fadeIn(tween(180)) + scaleIn(initialScale = 0.6f, animationSpec = tween(220)),
         ) {
-            Text("✓", color = Color(0xFF5FA860), style = androidx.compose.ui.text.TextStyle(fontSize = androidx.compose.ui.unit.sp(13)))
+            Text("✓", color = Color(0xFF5FA860), style = androidx.compose.ui.text.TextStyle(fontSize = 13.sp))
         }
     }
 }
