@@ -355,6 +355,10 @@ class DownloadService : Service() {
                 if (status == "downloading") { active++; total += x.optLong("total"); done += x.optLong("downloaded") }
                 if (status == "queued") keepsServiceAlive = true
                 if (status == "completed") publish(x)
+                if (status == "failed" || status == "interrupted") {
+                    val reason = x.safeString("error")
+                    if (reason.isNotBlank()) setEvent("error", reason)
+                }
             }
             val publicationPending = publishing.isNotEmpty() || hasPublicationRetry()
             val pendingAdds = PendingTransfers.pendingAdds(this).isNotEmpty()
@@ -458,6 +462,7 @@ class DownloadService : Service() {
             .putLong("finished_at_$id", System.currentTimeMillis())
             .putString("location_label_$id", locationLabel)
         if (!edit.commit()) throw IOException("Could not save publication state")
+        recordLastFetch("Completed", "$displayName · $locationLabel")
     }
 
     private fun publishToMediaStore(
@@ -782,8 +787,18 @@ class DownloadService : Service() {
         getSharedPreferences("events", MODE_PRIVATE).edit().putString("first_verified_done", "1").apply()
     }
 
+    /** Last fetch attempt evidence, reachable at the bottom of Settings during device testing. */
+    private fun recordLastFetch(outcome: String, detail: String) {
+        val time = java.text.SimpleDateFormat("dd MMM, HH:mm:ss", java.util.Locale.getDefault())
+            .format(java.util.Date(System.currentTimeMillis()))
+        val line = "$outcome · $detail · $time"
+        getSharedPreferences("events", MODE_PRIVATE).edit().putString("last_fetch_result", line).apply()
+    }
+
     private fun setEvent(key: String, value: String) {
         getSharedPreferences("events", MODE_PRIVATE).edit().putString(key, value).apply()
+        if (key == "error") recordLastFetch("Failed", value)
+        if (key == "fetch_started") recordLastFetch("Started", value)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

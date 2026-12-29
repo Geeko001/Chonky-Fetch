@@ -15,6 +15,9 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -26,6 +29,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -34,6 +38,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -114,7 +120,10 @@ private fun parseDownloads(context: Context, stalledIds: Set<String>): List<Down
             pausedByLimit = limited.containsKey(id),
         )
     }
-} catch (_: Exception) {
+} catch (e: Exception) {
+    context.getSharedPreferences("events", 0).edit()
+        .putString("error", "Chonku could not read the download list: ${e.message ?: "unknown reason"}")
+        .apply()
     emptyList()
 }
 
@@ -133,6 +142,20 @@ private fun eta(remaining: Long, speed: Double): String {
         seconds < 60 -> "${seconds}s left"
         seconds < 3600 -> "${seconds / 60}m left"
         else -> "${seconds / 3600}h ${seconds % 3600 / 60}m left"
+    }
+}
+
+private fun plainFetchError(raw: String): String {
+    val text = raw.trim()
+    return when {
+        text.isEmpty() -> "This link didn't answer. Check your internet and try again."
+        "429" in text -> "Server said slow down (429) — try again in a bit."
+        "403" in text -> "This server said no (403). Use a direct file link you are allowed to fetch."
+        "404" in text || "410" in text -> "This file wasn't found (404). Check the link."
+        "timeout" in text.lowercase() || "timed out" in text.lowercase() -> "This link didn't answer in time. Try again."
+        "network" in text.lowercase() || "connect" in text.lowercase() -> "No internet or the connection dropped. Check your network."
+        "https" in text.lowercase() -> "Chonku only fetches secure https:// links."
+        else -> text
     }
 }
 
@@ -413,6 +436,12 @@ private fun AppUi(
     var undoSnapshot by remember { mutableStateOf<Map<String, String?>?>(null) }
     var pendingStart by remember { mutableStateOf<DownloadUi?>(null) }
     var pendingStartAt by remember { mutableLongStateOf(0L) }
+    var lastFetchResult by remember { mutableStateOf(events.getString("last_fetch_result", "").orEmpty()) }
+    var cardView by remember { mutableStateOf(prefs.getBoolean("card_view", true)) }
+    val viewToggleInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val listToggleInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val fetchBarInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val downloadListState = rememberLazyListState()
     val lastDownloaded = remember { mutableMapOf<String, Long>() }
     val lastChangeAt = remember { mutableMapOf<String, Long>() }
 
@@ -458,8 +487,16 @@ private fun AppUi(
             }
             meteredNotice = events.getString("metered_waiting", "").orEmpty()
             eventError = events.getString("error", "").orEmpty()
-            if (pendingStart != null && (items.isNotEmpty() || eventError.isNotBlank() || now - pendingStartAt > 15_000L)) {
-                pendingStart = null
+            lastFetchResult = events.getString("last_fetch_result", "").orEmpty()
+            if (pendingStart != null) {
+                if (items.isNotEmpty() || eventError.isNotBlank()) {
+                    pendingStart = null
+                } else if (now - pendingStartAt > 15_000L) {
+                    pendingStart = null
+                    val msg = "Starting your download took too long. Check your connection and tap Retry."
+                    events.edit().putString("error", msg).apply()
+                    eventError = msg
+                }
             }
             delay(1000)
         }
@@ -638,7 +675,7 @@ private fun AppUi(
                         Image(painterResource(if (canvas == DarkCanvas) R.drawable.logo_lockup_dark else R.drawable.logo_lockup), "ChonkyFetch", modifier = Modifier.height(44.dp).weight(1f), contentScale = ContentScale.Fit, alignment = Alignment.CenterStart)
                         IconButton(onClick = { screen = "Settings" }) { Icon(Icons.Default.Settings, "Settings", tint = Muted) }
                     }
-                    Box(Modifier.fillMaxWidth()) {
+                    Box(Modifier.fillMaxWidth().height(52.dp).clipToBounds()) {
                         FallingChunks(reducedMotion = reducedMotion, count = 10)
                         Row(Modifier.fillMaxWidth().background(card, RoundedCornerShape(18.dp)).padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Image(painterResource(R.drawable.link_icon), "", modifier = Modifier.size(28.dp), contentScale = ContentScale.Fit)
@@ -648,10 +685,33 @@ private fun AppUi(
                                 BasicTextField(value = pasteLink, onValueChange = { pasteLink = it }, singleLine = true, textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface), modifier = Modifier.fillMaxWidth())
                             }
                             Spacer(Modifier.width(8.dp))
-                            Button(onClick = { openAdd(pasteLink) }, shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Fetch", color = Color.White) }
+                            Button(onClick = { openAdd(pasteLink) }, modifier = Modifier.then(squashOnPress(fetchBarInteraction, reducedMotion)), shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White), interactionSource = fetchBarInteraction) { Text("Fetch", color = Color.White) }
                         }
                     }
                     Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth().then(squashOnPress(viewToggleInteraction, reducedMotion)),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val views = listOf(false to "List", true to "Cards")
+                        views.forEach { (isCard, label) ->
+                            val selected = cardView == isCard
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    cardView = isCard
+                                    prefs.edit().putBoolean("card_view", isCard).apply()
+                                },
+                                label = { Text(label, color = if (selected) Color.White else textColor, fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Tangerine,
+                                    selectedLabelColor = Color.White,
+                                ),
+                                interactionSource = if (isCard) viewToggleInteraction else listToggleInteraction,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
                     if (showNotificationBanner) {
                         SettingCard {
                             Text("Your file is safely in Downloads", fontWeight = FontWeight.SemiBold)
@@ -680,19 +740,25 @@ private fun AppUi(
                     }
                     if (eventError.isNotBlank()) {
                         Spacer(Modifier.height(8.dp))
-                        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(14.dp)).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(eventError, color = Red, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            IconButton(onClick = { events.edit().remove("error").apply(); eventError = "" }) { Icon(Icons.Default.Close, "Dismiss", tint = Red) }
+                        SettingCard {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Image(painterResource(R.drawable.chonku_headshake), "Chonku says something went wrong", modifier = Modifier.size(44.dp), contentScale = ContentScale.Fit)
+                                Spacer(Modifier.width(8.dp))
+                                Text(plainFetchError(eventError), color = Red, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { events.edit().remove("error").apply(); eventError = "" }) { Icon(Icons.Default.Close, "Dismiss", tint = Red) }
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                TextButton(onClick = { events.edit().remove("error").apply(); eventError = ""; ctx.service("SYNC") }) { Text("Retry", color = TangerineInk) }
+                            }
                         }
                     }
                     val waitingCard = pendingStart
                     val active = (if (waitingCard != null) listOf(waitingCard) else emptyList()) +
                         items.filter { it.status in setOf("downloading", "queued", "paused", "interrupted", "failed") || (it.status == "completed" && !it.published) }
                     val completed = items.filter { it.status == "completed" && it.published }
+                    val parallaxDp = (downloadListState.firstVisibleItemScrollOffset % 120) / 20f
                     if (active.isEmpty() && completed.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Image(painterResource(R.drawable.paw_mark), "Chonku paw", modifier = Modifier.size(56.dp), contentScale = ContentScale.Fit)
-                            Spacer(Modifier.height(8.dp))
                             ChonkuStateArt("empty", isProbing = false, pausedByLimit = false, verifiedDone = false, reducedMotion = reducedMotion, size = 180.dp)
                             Spacer(Modifier.height(14.dp))
                             Text("No downloads yet", color = MaterialTheme.colorScheme.onSurface, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -701,9 +767,9 @@ private fun AppUi(
                             Spacer(Modifier.height(16.dp))
                             Button(onClick = { openAdd("") }, shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(contentColor = Color.White)) { Text("Fetch your first file", color = Color.White) }
                         }
-                    } else LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(top = 14.dp, bottom = 18.dp)) {
-                        if (active.isNotEmpty()) { item { SectionHeading("Active", textColor) }; items(active, key = { it.id }) { d -> DownloadCard(d, textColor, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> if (waitingCard != null && d.id == waitingCard.id) { events.edit().putString("error", "Starting your download. Try again in a moment.").apply() } else ctx.service(a, id) }) } }
-                        if (completed.isNotEmpty()) { item { SectionHeading("Completed", textColor) }; items(completed, key = { it.id }) { d -> DownloadCard(d, textColor, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> ctx.service(a, id) }) } }
+                    } else LazyColumn(state = downloadListState, modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(top = 14.dp, bottom = 18.dp)) {
+                        if (active.isNotEmpty()) { item { SectionHeading("Active", textColor) }; items(active, key = { it.id }) { d -> StaggerEntry(index = active.indexOf(d), reducedMotion = reducedMotion) { if (cardView) DownloadCard(d, textColor, reducedMotion, parallaxDp, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> if (waitingCard != null && d.id == waitingCard.id) { events.edit().putString("error", "Starting your download. Try again in a moment.").apply() } else ctx.service(a, id) }) else DownloadListRow(d, textColor, reducedMotion, parallaxDp, onOpen = { selectedId = d.id; screen = "Details" }) } } }
+                        if (completed.isNotEmpty()) { item { SectionHeading("Completed", textColor) }; items(completed, key = { it.id }) { d -> StaggerEntry(index = completed.indexOf(d), reducedMotion = reducedMotion) { if (cardView) DownloadCard(d, textColor, reducedMotion, parallaxDp, onOpen = { selectedId = d.id; screen = "Details" }, onAction = { a, id -> ctx.service(a, id) }) else DownloadListRow(d, textColor, reducedMotion, parallaxDp, onOpen = { selectedId = d.id; screen = "Details" }) } } }
                     }
                 }
                 "Settings" -> {
@@ -849,6 +915,13 @@ private fun AppUi(
                         Spacer(Modifier.height(2.dp))
                         Text("We are making an app, not brown rang.", color = Muted, fontSize = 10.sp)
                         Spacer(Modifier.height(12.dp))
+                        if (lastFetchResult.isNotBlank()) {
+                            SettingCard {
+                                Text("Last fetch", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                Text(lastFetchResult, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 3.dp))
+                            }
+                            Spacer(Modifier.height(12.dp))
+                        }
                     }
                 }
                 "History" -> DownloadHistoryScreen(items, ctx, textColor, onBack = { screen = "Downloads" })
@@ -918,7 +991,20 @@ private fun AppUi(
                 Text("That's a page, not a direct file", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.align(Alignment.CenterHorizontally))
                 Text(unsupportedMessage, color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
             }
-            if (invalidMessage.isNotBlank() || hint.isNotBlank()) Text(invalidMessage.ifBlank { hint }, color = Red, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp))
+            if (invalidMessage.isNotBlank() || hint.isNotBlank()) {
+                val sheetError = plainFetchError(invalidMessage.ifBlank { hint })
+                Spacer(Modifier.height(8.dp))
+                SettingCard {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Image(painterResource(R.drawable.chonku_headshake), "Chonku says this link didn't work", modifier = Modifier.size(48.dp), contentScale = ContentScale.Fit)
+                        Spacer(Modifier.width(10.dp))
+                        Text(sheetError, color = Red, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { activity.lifecycleScope.launch { probeLink() } }) { Text("Retry", color = TangerineInk) }
+                    }
+                }
+            }
 
             val scan = pageScan
             if (scan != null) {
@@ -1264,20 +1350,18 @@ private fun SettingCard(content: @Composable ColumnScope.() -> Unit) {
 
 private fun statusLabel(d: DownloadUi): String = when {
     d.pausedByLimit -> "Paused by Android"
-    d.status == "completed" && !d.published && d.publicationError.isNotBlank() -> "Failed"
-    d.status == "completed" && !d.published -> "Saving to Downloads"
-    d.stalled -> "Stalled"
-    d.error.contains("404") -> "Failed"
+    d.status == "failed" || d.error.isNotBlank() || (d.status == "completed" && d.publicationError.isNotBlank()) -> "Failed"
+    d.status == "completed" && d.published -> "Done"
+    d.status == "completed" -> "Finishing"
+    d.stalled -> "Waiting for the server"
+    d.status == "interrupted" -> "Waiting for network"
     else -> plainStatus(d.status)
 }
 
 private fun statusColor(d: DownloadUi): Color = when {
-    d.pausedByLimit -> TangerineInk
-    d.status == "completed" && !d.published && d.publicationError.isNotBlank() -> Red
-    d.status == "completed" && !d.published -> TangerineInk
-    d.stalled -> TangerineInk
+    d.status == "failed" || d.error.isNotBlank() || (d.status == "completed" && d.publicationError.isNotBlank()) -> Red
     d.status == "completed" && d.published -> Green
-    d.status == "failed" -> Red
+    d.pausedByLimit || d.stalled -> TangerineInk
     else -> TangerineInk
 }
 
@@ -1286,43 +1370,159 @@ private fun SectionHeading(title: String, textColor: Color) {
     Text(title, color = if (textColor == Ink) TangerineInk else Tangerine, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.padding(start = 3.dp, top = 5.dp, bottom = 1.dp))
 }
 
+/** Cards enter one after another with a tiny stagger; transform/opacity only. */
 @Composable
-private fun DownloadCard(d: DownloadUi, textColor: Color, onOpen: () -> Unit, onAction: (String, String) -> Unit) {
+private fun StaggerEntry(index: Int, reducedMotion: Boolean, content: @Composable () -> Unit) {
+    if (reducedMotion) {
+        content(); return
+    }
+    AnimatedVisibility(
+        visible = true,
+        enter = fadeIn(animationSpec = tween(220, delayMillis = (index.coerceIn(0, 5)) * 55)) +
+            slideInVertically(animationSpec = tween(220, delayMillis = (index.coerceIn(0, 5)) * 55)) { 12 },
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun DownloadListRow(
+    d: DownloadUi,
+    textColor: Color,
+    reducedMotion: Boolean,
+    parallaxDp: Float,
+    onOpen: () -> Unit,
+) {
+    val isDone = d.status == "completed" && d.published
+    val isFailed = d.status == "failed" || d.error.isNotBlank() || d.publicationError.isNotBlank()
+    val artStatus = when {
+        isFailed -> "failed"
+        isDone -> "completed"
+        d.status == "downloading" -> "downloading"
+        d.status == "paused" -> "paused"
+        d.status == "interrupted" || d.pausedByLimit -> "interrupted"
+        else -> "queued"
+    }
     SettingCard {
-        Text(d.name, color = textColor, fontWeight = FontWeight.Bold, maxLines = 1)
-        if (d.status == "completed" && d.published) {
-            Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(bytes(d.downloaded), color = Muted, fontSize = 13.sp)
+        Column(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                ChonkuCardArt(status = artStatus, reducedMotion = reducedMotion, parallaxDp = parallaxDp, size = 40.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(d.name, color = textColor, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
+                    Text(
+                        if (d.total > 0) bytes(d.total) else d.sizeText,
+                        color = Muted, fontSize = 11.sp,
+                    )
+                }
+                CompletionRing(progress = d.progress, done = isDone, reducedMotion = reducedMotion, size = 22.dp)
+            }
+            Spacer(Modifier.height(6.dp))
+            Box(Modifier.fillMaxWidth().height(6.dp).background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))) {
+                val fraction = if (isDone) 1f else if (isFailed) d.progress.coerceAtLeast(0.08f) else d.progress
+                val barColor = if (isDone) Green else if (isFailed) Red.copy(alpha = 0.7f) else Tangerine
+                Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(barColor, RoundedCornerShape(50)))
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                MorphingStatusText(statusLabel(d), statusColor(d), MaterialTheme.typography.labelSmall, reducedMotion)
                 Spacer(Modifier.weight(1f))
-                Text("Done", color = Green, fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = onOpen) { Text("Details") }
+                if (isFailed) {
+                    Text(plainFetchError(d.publicationError.ifBlank { d.error }), color = Red, fontSize = 11.sp, maxLines = 1)
+                } else if (d.total > 0) {
+                    OdometerNumber("${(d.progress * 100).toInt()}%", Muted, MaterialTheme.typography.labelSmall, reducedMotion)
+                }
             }
-        } else if (d.status == "completed" && !d.published) {
-            Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(statusLabel(d), color = statusColor(d), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                Spacer(Modifier.weight(1f))
-                if (d.publicationError.isNotBlank()) TextButton(onClick = { onAction("PUBLISH_RETRY", d.id) }) { Text("Retry", color = TangerineInk) }
-                TextButton(onClick = onOpen) { Text("Details") }
+        }
+    }
+}
+
+@Composable
+private fun DownloadCard(
+    d: DownloadUi,
+    textColor: Color,
+    reducedMotion: Boolean,
+    parallaxDp: Float,
+    onOpen: () -> Unit,
+    onAction: (String, String) -> Unit,
+) {
+    val artStatus = when {
+        d.pausedByLimit -> "interrupted"
+        d.status == "failed" || d.error.isNotBlank() || d.publicationError.isNotBlank() -> "failed"
+        d.status == "completed" -> "completed"
+        d.status == "downloading" -> "downloading"
+        d.status == "paused" -> "paused"
+        d.status == "interrupted" -> "interrupted"
+        else -> "queued"
+    }
+    val isDone = d.status == "completed" && d.published
+    val isFailed = artStatus == "failed"
+    val reason = plainFetchError(d.publicationError.ifBlank { d.error })
+    val glow = if (d.status == "downloading" && !reducedMotion) {
+        Modifier.shadow(6.dp, RoundedCornerShape(14.dp), ambientColor = Tangerine, spotColor = Tangerine)
+            .border(1.dp, Tangerine.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+    } else Modifier
+    SettingCard {
+        Row(Modifier.fillMaxWidth().then(glow), verticalAlignment = Alignment.CenterVertically) {
+            ChonkuCardArt(status = artStatus, reducedMotion = reducedMotion, parallaxDp = parallaxDp, size = 64.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(d.name, color = textColor, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(
+                    if (d.total > 0) bytes(d.total) else d.sizeText,
+                    color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                    MorphingStatusText(statusLabel(d), statusColor(d), androidx.compose.ui.text.TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), reducedMotion)
+                    Spacer(Modifier.width(8.dp))
+                    CompletionRing(progress = d.progress, done = isDone, reducedMotion = reducedMotion, size = 20.dp)
+                }
             }
-            if (d.publicationError.isNotBlank()) Text(d.publicationError, color = Red, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
-        } else {
-            Text(statusLabel(d), color = statusColor(d), fontSize = 13.sp, modifier = Modifier.padding(top = 3.dp, bottom = 9.dp))
-            Box(Modifier.fillMaxWidth().height(12.dp).background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))) {
-                if (d.total > 0) Box(Modifier.fillMaxWidth(d.progress).fillMaxHeight().background(Tangerine, RoundedCornerShape(50)))
-                else if (d.status == "downloading") LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.Center), color = Tangerine, trackColor = MaterialTheme.colorScheme.outlineVariant)
+            TextButton(onClick = onOpen) { Text("Details") }
+        }
+        if (isFailed && reason.isNotBlank()) {
+            Text(reason, color = Red, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        Box(Modifier.fillMaxWidth().height(10.dp).background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))) {
+            val barColor = when {
+                isDone -> Green
+                isFailed -> Red.copy(alpha = 0.7f)
+                else -> Tangerine
             }
-            val percent = if (d.total > 0) "${(d.progress * 100).toInt()}%" else "—"
-            val stats = listOf(percent, d.sizeText)
-                .plus(if (d.stalled) listOf("waiting for the server") else if (d.speed > 0) listOf("${bytes(d.speed.toLong())}/s") else emptyList())
-                .plus(if (d.etaText.isNotBlank()) listOf(d.etaText) else emptyList())
-            Text(stats.joinToString("  ·  "), color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            val barFraction = when {
+                isDone -> 1f
+                isFailed -> d.progress.coerceAtLeast(0.08f)
+                d.total > 0 -> d.progress
+                else -> 0.08f
+            }
+            Box(Modifier.fillMaxWidth(barFraction).fillMaxHeight().background(barColor, RoundedCornerShape(50)))
+            if (isDone) Text("✓", color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp))
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (isDone) {
+                Text("Done  ·  ${d.sizeText}", color = Muted, fontSize = 12.sp)
+            } else {
+                OdometerNumber(if (d.total > 0) "${(d.progress * 100).toInt()}%" else "—", Muted, androidx.compose.ui.text.TextStyle(fontSize = 12.sp), reducedMotion)
+                Text("  ·  ${d.sizeText}", color = Muted, fontSize = 12.sp)
+                if (d.stalled) Text("  ·  waiting for the server", color = TangerineInk, fontSize = 12.sp)
+                else if (d.speed > 0 && d.status == "downloading") {
+                    Text("  ·  ", color = Muted, fontSize = 12.sp)
+                    OdometerNumber("${bytes(d.speed.toLong())}/s", Muted, androidx.compose.ui.text.TextStyle(fontSize = 12.sp), reducedMotion)
+                }
+            }
+        }
+        if (isFailed || d.status == "interrupted") {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
+                TextButton(onClick = { onAction(if (isFailed) "PUBLISH_RETRY" else "RESUME", d.id) }) { Text("Retry", color = TangerineInk) }
+                TextButton(onClick = { onAction("CANCEL", d.id) }) { Text("Cancel", color = Red) }
+            }
+        } else if (!isDone) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
                 TextButton(onClick = { onAction(if (d.status == "downloading") "PAUSE" else "RESUME", d.id) }) {
                     Text(if (d.status == "downloading") "Pause" else "Resume", color = TangerineInk)
                 }
                 TextButton(onClick = { onAction("CANCEL", d.id) }) { Text("Cancel", color = Red) }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onOpen) { Text("Details") }
             }
         }
     }
