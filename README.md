@@ -1,4 +1,4 @@
-# ChonkyFetch
+# Chonky-Fetch
 
 ChonkyFetch is a small Android app for one job: fetching a direct file link you already have, even when your connection is slow, flaky, or prepaid. Chonku the cat is the face and voice — he keeps you company and tells you what is really happening. Under the hood, the Kotlin and Jetpack Compose app uses a Rust transfer engine through JNI. Its Android application ID is `com.dm.app`.
 
